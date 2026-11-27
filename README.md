@@ -1,4 +1,4 @@
-# Secret Americas | Blacksi Port (v0.8.0)
+# Secret Americas | Blacksi Port (v0.9.5)
 
 An optimized, Windows 10/11-ready **NVIDIA RTX** fork of [VIctory](https://github.com/Marvisak/VIctory) (an open-source Xbox Series compatibility layer), combining the best community performance, stability, audio, and upscaling breakthroughs into one unified build with a built-in GUI launcher and live Debug HUD.
 
@@ -6,7 +6,13 @@ An optimized, Windows 10/11-ready **NVIDIA RTX** fork of [VIctory](https://githu
 
 ---
 
-## Key Features (v0.8.0)
+## Key Features (v0.9.5)
+
+### Performance Highlights (20-Minute Endurance Tested — i7-11700 + RTX 5060 Ti 16 GB)
+- **Zero crashes / zero long-session slowdown** over 20 continuous minutes (`5,380 MB` textures streamed, `0` pipelines pending).
+- **14.3–15.0 fps base (`70.2 ms/frame`, `59.4 ms` preparing, `1.7 ms` heap buffers, `9.0 ms` copy-back)** → **~28–30 fps** with **DLSS Frame Generation 2x**.
+- **Helper Thread Priority (`VICTORY_HELPER_PRIORITY=1`)**: Elevates copy/landing/descriptor workers to `AboveNormal`, preventing game threads from starving frame preparation on 6–8 core CPUs.
+- **Long-Session Slowdown Fix & Shared Prelude Pool (`foxhound 0.2.0-pre.4`)**: Evicts released textures from look tables, pools command list preludes (~190 alive vs ~1,100), adds `VICTORY_TEXSPK_PASS_MS=8` + `VICTORY_PASSES_HOT=1`, and auto-selects the highest-VRAM GPU (`VICTORY_ADAPTER`).
 
 ### Upscaling & Frame Generation (NVIDIA RTX)
 - **DLSS Super Resolution (`VICTORY_DLSS=1`)**: Intercepts the title's FidelityFX (`ffxDispatch`) pass to feed color, depth, motion vectors, exposure, and reactive mask directly into NVIDIA Streamline (`dlaa`, `quality`, `balanced`, `performance`, `ultraperformance`).
