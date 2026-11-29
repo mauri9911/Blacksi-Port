@@ -60,6 +60,8 @@ pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std
         let _aside = crate::timeline::span("beside: the heap's views");
         let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_default();
         told.found(found);
+        // Run periodic hole probe after waking HostList::close so it never blocks list close.
+        crate::watch::look_at_holes();
     });
     let thread = THREAD.get_or_init(|| {
         let (send, jobs) = std::sync::mpsc::channel::<Job>();

@@ -360,6 +360,20 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         i = k;
     }
     note_hot(&written);
+    // Keep `asked` sorted and coalesced so `partition_point` lookups are exact.
+    if asked.len() > 1 {
+        asked.sort_unstable_by_key(|&(a, _)| a);
+        let mut w = 0usize;
+        for r in 1..asked.len() {
+            if asked[r].0 <= asked[w].1 {
+                asked[w].1 = asked[w].1.max(asked[r].1);
+            } else {
+                w += 1;
+                asked[w] = asked[r];
+            }
+        }
+        asked.truncate(w + 1);
+    }
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
     j.ahead = asked;
@@ -576,6 +590,20 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         }
     }
     note_hot(&written);
+    // Keep `ahead` sorted and coalesced so `partition_point` lookups are exact.
+    if ahead.len() > 1 {
+        ahead.sort_unstable_by_key(|&(a, _)| a);
+        let mut w = 0usize;
+        for r in 1..ahead.len() {
+            if ahead[r].0 <= ahead[w].1 {
+                ahead[w].1 = ahead[w].1.max(ahead[r].1);
+            } else {
+                w += 1;
+                ahead[w] = ahead[r];
+            }
+        }
+        ahead.truncate(w + 1);
+    }
     let mut j = journal_mut();
     // A number of its own, and the one this asking stands under: between
     // the two parts another thread may have asked about a range of the
@@ -657,12 +685,16 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 /// pages written since tracking began and the asking that last found each
 /// written, with the number of the asking that stands (as [`writes`] gives
 /// it). `None` if the kernel would have to be asked.
+#[inline]
+fn ahead_covers(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let idx = ahead.partition_point(|&(a, _)| a <= first);
+    idx > 0 && ahead[idx - 1].1 >= last
+}
+
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    ahead_covers(&j.ahead, first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -681,7 +713,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| ahead_covers(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -763,9 +795,29 @@ pub(crate) fn journal_read() -> JournalGuard {
     JournalGuard(journal())
 }
 
+#[allow(dead_code)]
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
     let j = JournalGuard(journal());
     nothing_new_in(&j, start, end, base, copied, ranged)
+}
+
+/// Lock-free fast-path of [`nothing_new_in`] when a whole-range asking `ranged > 0`
+/// already covers `[start, end)` — avoids taking `Shadow::copied`'s mutex.
+pub(crate) fn nothing_new_ranged(guard: &JournalGuard, start: usize, end: usize, ranged: u64) -> bool {
+    if ranged == 0 {
+        return false;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let known = published(start, end);
+    #[cfg(feature = "diagnostics")]
+    if known {
+        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+    }
+    let j = &guard.0;
+    if !known && !ahead_covers(&j.ahead, first, last) {
+        return false;
+    }
+    j.written.range(first..last).all(|(_, &write)| write <= ranged)
 }
 
 pub(crate) fn nothing_new_in(guard: &JournalGuard, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
@@ -1533,9 +1585,42 @@ impl Blocks {
     }
 
     fn insert_all(&mut self, blocks: std::ops::Range<usize>) {
-        for block in blocks {
-            self.insert(block);
+        let (mut at, end) = (blocks.start, blocks.end);
+        while at < end {
+            let piece_idx = at / Blocks::IN_PIECE;
+            let piece_base = piece_idx * Blocks::IN_PIECE;
+            let piece_end = (piece_base + Blocks::IN_PIECE).min(end);
+            let piece = self.0.entry(piece_idx).or_insert_with(|| Box::new([0; Blocks::WORDS]));
+            let from = at - piece_base;
+            let to = piece_end - piece_base;
+            for w in from / 64..to.div_ceil(64) {
+                piece[w] |= in_word(w * 64, from, to);
+            }
+            at = piece_end;
         }
+    }
+
+    /// Whether every block in `[first, last)` is set (word-level, fail-fast).
+    fn all_set(&self, first: usize, last: usize) -> bool {
+        let mut at = first;
+        while at < last {
+            let piece_idx = at / Blocks::IN_PIECE;
+            let piece_base = piece_idx * Blocks::IN_PIECE;
+            let piece_end = (piece_base + Blocks::IN_PIECE).min(last);
+            let Some(piece) = self.0.get(&piece_idx) else {
+                return false;
+            };
+            let from = at - piece_base;
+            let to = piece_end - piece_base;
+            for w in from / 64..to.div_ceil(64) {
+                let mask = in_word(w * 64, from, to);
+                if (piece[w] & mask) != mask {
+                    return false;
+                }
+            }
+            at = piece_end;
+        }
+        true
     }
 
     /// Those of `range`, in order.
@@ -2004,40 +2089,41 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // runtime's. Windows is asked with the lock not held (the range is, no
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
-    let unsure: Vec<usize> = {
-        let g = guards_timed();
-        if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) && !unsettled(first, last) {
-            // Nothing written, mapped or new since the range was last taken.
-            #[cfg(feature = "diagnostics")]
-            tally(3, 1);
-            return Some(Vec::new());
+    let mut g = guards_timed();
+    if g.clean.all_set(first, last) && !BESIDE.any(first, last) && !unsettled(first, last) {
+        // Nothing written, mapped or new since the range was last taken.
+        #[cfg(feature = "diagnostics")]
+        tally(3, 1);
+        return Some(Vec::new());
+    }
+    let unsure: Vec<usize> = g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect();
+    let rest = rest();
+    if !unsure.is_empty() {
+        drop(g);
+        let mut came: Vec<(usize, bool)> = Vec::new();
+        let mut uncommitted_until = first;
+        for block in unsure {
+            // One question for the blocks of a region.
+            if block >= uncommitted_until {
+                uncommitted_until = uncommitted_end(block);
+                #[cfg(feature = "diagnostics")]
+                tally(9, 1);
+            }
+            if block >= uncommitted_until {
+                // The hole may have been given up, and its address be the
+                // title's heap's, or code's, now: not ours to guard.
+                came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+            }
         }
-        g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect()
-    };
-    let mut came: Vec<(usize, bool)> = Vec::new();
-    let mut uncommitted_until = first;
-    for block in unsure {
-        // One question for the blocks of a region.
-        if block >= uncommitted_until {
-            uncommitted_until = uncommitted_end(block);
-            #[cfg(feature = "diagnostics")]
-            tally(9, 1);
-        }
-        if block >= uncommitted_until {
-            // The hole may have been given up, and its address be the
-            // title's heap's, or code's, now: not ours to guard.
-            came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+        g = guards_timed();
+        for &(block, view) in &came {
+            if g.absent.remove(block) && !view {
+                g.foreign.insert(block);
+            }
         }
     }
-    let rest = rest();
-    let mut g = guards_timed();
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
-    for &(block, view) in &came {
-        if g.absent.remove(block) && !view {
-            g.foreign.insert(block);
-        }
-    }
     // The range's blocks that are neither clean nor known to be holes. A
     // frame asks about some 10 GB of view memory, 150,000 blocks, nearly all
     // clean.

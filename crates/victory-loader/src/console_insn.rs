@@ -76,6 +76,17 @@ fn patches_clzero() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_CLZERO").is_none_or(|v| v != "0"))
 }
 
+/// Whether immediate SSE4a bit-field instructions (`insertq` / `extrq` with
+/// length and index immediates, which Intel CPUs lack) are replaced at their
+/// first fault by a jump to a native SSE2 stub ([`insertq_stub`], [`extrq_stub`]).
+/// Each fault on an Intel CPU otherwise trips through Windows' exception
+/// dispatcher (~65,536 faults seen in 3 minutes on Core i7-11700). On by
+/// default; `VICTORY_PATCH_SSE4A=0` emulates each time, as before.
+fn patches_sse4a() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_SSE4A").is_none_or(|v| v != "0"))
+}
+
 /// `jmp rel32` at `at` to `to`, if it reaches.
 pub(crate) fn jump(at: usize, to: usize) -> Option<[u8; 5]> {
     let rel = i32::try_from(to as i64 - (at as i64 + 5)).ok()?;
@@ -109,9 +120,9 @@ fn clzero_stub(at: usize, stub: usize, cmp: [u8; 3]) -> Option<Vec<u8>> {
     Some(code)
 }
 
-/// Room for [`clzero_stub`]s near the title's code: where it is and the bytes used.
+/// Room for [`clzero_stub`]s and SSE4a stubs near the title's code: where it is and the bytes used.
 static STUBS: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
-pub(crate) const STUBS_LEN: usize = 64 << 10;
+pub(crate) const STUBS_LEN: usize = 128 << 10;
 
 /// Memory for code within reach of a `jmp rel32` at `at`.
 pub(crate) fn near(at: usize) -> Option<usize> {
@@ -154,6 +165,162 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
         std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
         *used += body.len().next_multiple_of(16);
         patch(at, [a, b, c, d, e], jump)
+    }
+}
+
+/// Native SSE2 stub for `extrq xmm(dst), imm8(len), imm8(idx)` at `at`:
+/// shifts the bit field out of `dst[63:0]`, zeroes `dst[127:64]`, preserves all
+/// GPRs and `RFLAGS`, and jumps back to `at + insn_len`.
+fn extrq_stub(at: usize, stub: usize, insn_len: usize, dst: u8, field_len: u8, field_idx: u8) -> Option<Vec<u8>> {
+    if insn_len < 5 || dst >= 16 {
+        return None;
+    }
+    let idx6 = field_idx & 63;
+    let len6 = match field_len & 63 {
+        0 => 64,
+        n => n,
+    };
+    let mut code = Vec::with_capacity(24);
+    let push_shift = |code: &mut Vec<u8>, op_ext: u8, imm: u8| {
+        if imm == 0 {
+            return;
+        }
+        code.push(0x66);
+        if dst >= 8 {
+            code.push(0x41);
+        }
+        code.extend_from_slice(&[0x0F, 0x73, op_ext | (dst & 7), imm]);
+    };
+    if u32::from(idx6) + u32::from(len6) <= 64 {
+        let shl = 64 - (idx6 + len6);
+        let shr = 64 - len6;
+        push_shift(&mut code, 0xF0, shl); // psllq xmm(dst), shl
+        push_shift(&mut code, 0xD0, shr); // psrlq xmm(dst), shr
+    } else {
+        push_shift(&mut code, 0xD0, idx6); // psrlq xmm(dst), idx6
+    }
+    // movq xmm(dst), xmm(dst): keeps low 64 bits and zeroes high 64 bits.
+    code.push(0xF3);
+    if dst >= 8 {
+        code.push(0x45);
+    }
+    let r = dst & 7;
+    code.extend_from_slice(&[0x0F, 0x7E, 0xC0 | (r << 3) | r]);
+    let jmp_at = stub + code.len();
+    code.extend(jump(jmp_at, at + insn_len)?);
+    Some(code)
+}
+
+/// Native SSE2 stub for `insertq xmm(dst), xmm(src), imm8(len), imm8(idx)` at `at`:
+/// splices the low `len` bits of `src[63:0]` into `dst` starting at bit `idx`,
+/// zeroes `dst[127:64]`, preserves all GPRs, scratch XMMs and `RFLAGS`, and
+/// jumps back to `at + insn_len`.
+fn insertq_stub(
+    at: usize,
+    stub: usize,
+    insn_len: usize,
+    dst: u8,
+    src: u8,
+    field_len: u8,
+    field_idx: u8,
+) -> Option<Vec<u8>> {
+    if insn_len < 5 || dst >= 16 || src >= 16 {
+        return None;
+    }
+    let mut free = (0u8..8).filter(|&r| r != dst && r != src);
+    let (t0, t1) = (free.next()?, free.next()?);
+    let len32 = match field_len & 63 {
+        0 => 64,
+        n => n as u32,
+    };
+    let idx6 = field_idx & 63;
+    let ones = if len32 >= 64 { u64::MAX } else { (1u64 << len32) - 1 };
+    let mask = ones.checked_shl(u32::from(idx6)).unwrap_or(0);
+
+    let mut code = Vec::with_capacity(80);
+    // lea rsp, [rsp - 32] (does not touch RFLAGS)
+    code.extend_from_slice(&[0x48, 0x8D, 0x64, 0x24, 0xE0]);
+    // movdqu [rsp], xmm(t0)
+    code.extend_from_slice(&[0xF3, 0x0F, 0x7F, 0x04 | (t0 << 3), 0x24]);
+    // movdqu [rsp + 16], xmm(t1)
+    code.extend_from_slice(&[0xF3, 0x0F, 0x7F, 0x44 | (t1 << 3), 0x24, 0x10]);
+    // movq xmm(t0), xmm(src)
+    code.push(0xF3);
+    if src >= 8 {
+        code.push(0x41);
+    }
+    code.extend_from_slice(&[0x0F, 0x7E, 0xC0 | (t0 << 3) | (src & 7)]);
+    // psllq xmm(t0), idx6
+    if idx6 > 0 {
+        code.extend_from_slice(&[0x66, 0x0F, 0x73, 0xF0 | t0, idx6]);
+    }
+    // movq xmm(t1), [rip + disp32]
+    code.extend_from_slice(&[0xF3, 0x0F, 0x7E, 0x05 | (t1 << 3)]);
+    let disp_at = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    // pand xmm(t0), xmm(t1)
+    code.extend_from_slice(&[0x66, 0x0F, 0xDB, 0xC0 | (t0 << 3) | t1]);
+    // pandn xmm(t1), xmm(dst)  -> t1 = (!mask) & dst
+    code.push(0x66);
+    if dst >= 8 {
+        code.push(0x41);
+    }
+    code.extend_from_slice(&[0x0F, 0xDF, 0xC0 | (t1 << 3) | (dst & 7)]);
+    // por xmm(t1), xmm(t0)
+    code.extend_from_slice(&[0x66, 0x0F, 0xEB, 0xC0 | (t1 << 3) | t0]);
+    // movq xmm(dst), xmm(t1)  -> zeroes dst[127:64]
+    code.push(0xF3);
+    if dst >= 8 {
+        code.push(0x44);
+    }
+    code.extend_from_slice(&[0x0F, 0x7E, 0xC0 | ((dst & 7) << 3) | t1]);
+    // movdqu xmm(t0), [rsp]
+    code.extend_from_slice(&[0xF3, 0x0F, 0x6F, 0x04 | (t0 << 3), 0x24]);
+    // movdqu xmm(t1), [rsp + 16]
+    code.extend_from_slice(&[0xF3, 0x0F, 0x6F, 0x44 | (t1 << 3), 0x24, 0x10]);
+    // lea rsp, [rsp + 32]
+    code.extend_from_slice(&[0x48, 0x8D, 0x64, 0x24, 0x20]);
+    // jmp rel32 back to at + insn_len
+    let jmp_at = stub + code.len();
+    code.extend(jump(jmp_at, at + insn_len)?);
+    // Align/append 8-byte mask constant right after jmp and patch disp32.
+    let mask_at = code.len();
+    let disp = i32::try_from(mask_at as isize - (disp_at as isize + 4)).ok()?;
+    code[disp_at..disp_at + 4].copy_from_slice(&disp.to_le_bytes());
+    code.extend_from_slice(&mask.to_le_bytes());
+    Some(code)
+}
+
+/// Allocates a stub near `at` via `make(stub_addr)` and overwrites the first
+/// five bytes of `was` at `at` with a `jmp rel32` to it.
+///
+/// # Safety
+/// `at` is inside mapped title code and `make` emits a semantically identical
+/// stub ending in a jump to `at + was.len()`.
+unsafe fn patch_stub(at: usize, was: &[u8], make: impl FnOnce(usize) -> Option<Vec<u8>>) -> bool {
+    if was.len() < 5 || (at & 15) + 5 > 16 {
+        return false;
+    }
+    let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+    if stubs.is_none() {
+        *stubs = near(at).map(|place| (place, 0));
+    }
+    let Some((place, used)) = stubs.as_mut() else {
+        return false;
+    };
+    let stub = *place + *used;
+    let (Some(body), Some(jump)) = (make(stub), jump(at, stub)) else {
+        return false;
+    };
+    if *used + body.len() > STUBS_LEN {
+        return false;
+    }
+    let head = [was[0], was[1], was[2], was[3], was[4]];
+    // SAFETY: `stub` lies inside our RWX allocation and is unused until `patch` publishes `jump`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
+        *used += body.len().next_multiple_of(16);
+        patch(at, head, jump)
     }
 }
 
@@ -497,7 +664,17 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             *regs[r as usize & 15] = cpu;
         }
         // the low quadword changes; the high one is zeroed, as a Zen 5 does
-        ConsoleOnly::Extrq { dst, src, len, idx } => {
+        ConsoleOnly::Extrq { dst, src, len: flen, idx } => {
+            if src.is_none()
+                && len >= 5
+                && patches_sse4a()
+                // SAFETY: `rip` is an immediate `extrq` in mapped code; `extrq_stub`
+                // preserves all GPRs and flags and jumps to `rip + len`.
+                && unsafe { patch_stub(rip, &code[..len], |stub| extrq_stub(rip, stub, len, dst, flen, idx)) }
+            {
+                #[cfg(feature = "diagnostics")]
+                sites::patched();
+            }
             // SAFETY: the context's XMM registers (CONTEXT_FLOATING_POINT is captured for exceptions).
             let x = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let (len, idx) = match src {
@@ -505,17 +682,27 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
                     let c = x[s as usize & 15].Low;
                     (c as u8, (c >> 8) as u8)
                 }
-                None => (len, idx),
+                None => (flen, idx),
             };
             let d = &mut x[dst as usize & 15];
             d.Low = decode::extrq(d.Low, len, idx);
             d.High = 0;
         }
-        ConsoleOnly::Insertq { dst, src, reg, len, idx } => {
+        ConsoleOnly::Insertq { dst, src, reg, len: flen, idx } => {
+            if !reg
+                && len >= 5
+                && patches_sse4a()
+                // SAFETY: `rip` is an immediate `insertq` in mapped code; `insertq_stub`
+                // preserves all GPRs, scratch XMMs and flags and jumps to `rip + len`.
+                && unsafe { patch_stub(rip, &code[..len], |stub| insertq_stub(rip, stub, len, dst, src, flen, idx)) }
+            {
+                #[cfg(feature = "diagnostics")]
+                sites::patched();
+            }
             // SAFETY: as above.
             let x = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let s = x[src as usize & 15];
-            let (len, idx) = if reg { (s.High as u8, (s.High >> 8) as u8) } else { (len, idx) };
+            let (len, idx) = if reg { (s.High as u8, (s.High >> 8) as u8) } else { (flen, idx) };
             let d = &mut x[dst as usize & 15];
             d.Low = decode::insertq(d.Low, s.Low, len, idx);
             d.High = 0;
@@ -649,5 +836,204 @@ mod tests {
         }
         assert!(clzero_stub(0x1000, 0x2000, [0x48, 0x39, 0xc0]).is_none(), "against rax itself");
         assert!(jump(0x1000, 0x9000_0000_0000).is_none(), "out of reach");
+    }
+
+    #[test]
+    fn sse4a_immediate_instructions_become_native_stubs_and_keep_flags() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        #[repr(C, align(16))]
+        struct State {
+            dst: u128,
+            src: u128,
+            s2: u128,
+            s3: u128,
+            flags_in: u64,
+            flags_out: u64,
+        }
+        // Check extrq + insertq cases (including GTA VI's 7-byte [66 F2 0F 78 C1 10 10], dst==src, and XMM9/XMM10).
+        struct Case {
+            name: &'static str,
+            insn: &'static [u8],
+            dst: u8,
+            src: Option<u8>,
+            is_insertq: bool,
+            len: u8,
+            idx: u8,
+        }
+        let cases = [
+            Case {
+                name: "gtavi insertq xmm0, xmm1, 16, 16",
+                insn: &[0x66, 0xF2, 0x0F, 0x78, 0xC1, 0x10, 0x10],
+                dst: 0,
+                src: Some(1),
+                is_insertq: true,
+                len: 16,
+                idx: 16,
+            },
+            Case {
+                name: "insertq xmm0, xmm0, 8, 24 (dst==src)",
+                insn: &[0xF2, 0x0F, 0x78, 0xC0, 0x08, 0x18],
+                dst: 0,
+                src: Some(0),
+                is_insertq: true,
+                len: 8,
+                idx: 24,
+            },
+            Case {
+                name: "insertq xmm0, xmm1, 0, 0 (len=64)",
+                insn: &[0xF2, 0x0F, 0x78, 0xC1, 0x00, 0x00],
+                dst: 0,
+                src: Some(1),
+                is_insertq: true,
+                len: 0,
+                idx: 0,
+            },
+            Case {
+                name: "insertq xmm0, xmm1, 8, 60 (past 64)",
+                insn: &[0xF2, 0x0F, 0x78, 0xC1, 0x08, 0x3C],
+                dst: 0,
+                src: Some(1),
+                is_insertq: true,
+                len: 8,
+                idx: 60,
+            },
+            Case {
+                name: "insertq xmm4, xmm5, 12, 8 (high scratch check)",
+                insn: &[0xF2, 0x0F, 0x78, 0xE5, 0x0C, 0x08],
+                dst: 4,
+                src: Some(5),
+                is_insertq: true,
+                len: 12,
+                idx: 8,
+            },
+            Case {
+                name: "extrq xmm0, 8, 16",
+                insn: &[0x66, 0x0F, 0x78, 0xC0, 0x08, 0x10],
+                dst: 0,
+                src: None,
+                is_insertq: false,
+                len: 8,
+                idx: 16,
+            },
+            Case {
+                name: "extrq xmm0, 0, 0 (len=64)",
+                insn: &[0x66, 0x0F, 0x78, 0xC0, 0x00, 0x00],
+                dst: 0,
+                src: None,
+                is_insertq: false,
+                len: 0,
+                idx: 0,
+            },
+            Case {
+                name: "extrq xmm0, 1, 63",
+                insn: &[0x66, 0x0F, 0x78, 0xC0, 0x01, 0x3F],
+                dst: 0,
+                src: None,
+                is_insertq: false,
+                len: 1,
+                idx: 63,
+            },
+        ];
+
+        for c in cases {
+            // SAFETY: local RWX page freed before returning.
+            unsafe {
+                let page = VirtualAlloc(
+                    std::ptr::null(),
+                    4096,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_EXECUTE_READWRITE,
+                ) as usize;
+                assert_ne!(page, 0);
+                // Place stub inside the same page (well within 2 GiB, guarantees near() not needed)
+                // and verify through patch() directly as well as emulate() path.
+                let mut wrapper = Vec::<u8>::new();
+                // mov r10, rcx (49 89 CA)
+                wrapper.extend_from_slice(&[0x49, 0x89, 0xCA]);
+                let emit_xmm_load = |buf: &mut Vec<u8>, reg: u8, off: u8| {
+                    // movdqu xmm(reg), [r10 + off] -> F3 41 0F 6F (0x42 | reg<<3) off
+                    buf.extend_from_slice(&[0xF3, 0x41, 0x0F, 0x6F, 0x42 | ((reg & 7) << 3), off]);
+                };
+                let emit_xmm_store = |buf: &mut Vec<u8>, reg: u8, off: u8| {
+                    // movdqu [r10 + off], xmm(reg) -> F3 41 0F 7F (0x42 | reg<<3) off
+                    buf.extend_from_slice(&[0xF3, 0x41, 0x0F, 0x7F, 0x42 | ((reg & 7) << 3), off]);
+                };
+                // Save volatile scratch xmm2/xmm3 from state.s2/s3 and input src/dst.
+                emit_xmm_load(&mut wrapper, 2, 32);
+                emit_xmm_load(&mut wrapper, 3, 48);
+                if let Some(src) = c.src
+                    && src != c.dst
+                {
+                    emit_xmm_load(&mut wrapper, src, 16);
+                }
+                emit_xmm_load(&mut wrapper, c.dst, 0);
+                // push qword [r10 + 64]; popfq
+                wrapper.extend_from_slice(&[0x41, 0xFF, 0x72, 64, 0x9D]);
+                // Pad so `rip` is 16-byte aligned (never crosses 16-byte boundary).
+                while wrapper.len() & 15 != 0 {
+                    wrapper.push(0x90);
+                }
+                let insn_at = page + wrapper.len();
+                wrapper.extend_from_slice(c.insn);
+                // pushfq; pop qword [r10 + 72]
+                wrapper.extend_from_slice(&[0x9C, 0x41, 0x8F, 0x42, 72]);
+                emit_xmm_store(&mut wrapper, c.dst, 0);
+                emit_xmm_store(&mut wrapper, 2, 32);
+                emit_xmm_store(&mut wrapper, 3, 48);
+                wrapper.push(0xC3); // ret
+                std::ptr::copy_nonoverlapping(wrapper.as_ptr(), page as *mut u8, wrapper.len());
+
+                let mut context: CONTEXT = std::mem::zeroed();
+                context.Rip = insn_at as u64;
+                let dst_in = ((0xCAFE_BABE_1122_3344u128) << 64) | 0x1234_5678_9ABC_DEF0u128;
+                let src_in = ((0xDEAD_BEEF_9988_7766u128) << 64) | 0xA5A5_F0F0_0F0F_5A5Au128;
+                {
+                    let x = &mut context.Anonymous.FltSave.XmmRegisters;
+                    x[c.dst as usize].Low = dst_in as u64;
+                    x[c.dst as usize].High = (dst_in >> 64) as i64;
+                    if let Some(src) = c.src
+                        && src != c.dst
+                    {
+                        x[src as usize].Low = src_in as u64;
+                        x[src as usize].High = (src_in >> 64) as i64;
+                    }
+                }
+                assert_eq!(emulate(&mut context), CONTINUE_EXECUTION, "{}", c.name);
+                assert_eq!(context.Rip, insn_at as u64 + c.insn.len() as u64);
+                let expected_low = if c.is_insertq {
+                    let s_low = if c.src == Some(c.dst) { dst_in as u64 } else { src_in as u64 };
+                    decode::insertq(dst_in as u64, s_low, c.len, c.idx)
+                } else {
+                    decode::extrq(dst_in as u64, c.len, c.idx)
+                };
+                {
+                    let x = &context.Anonymous.FltSave.XmmRegisters;
+                    assert_eq!(x[c.dst as usize].Low, expected_low, "emulated low ({})", c.name);
+                    assert_eq!(x[c.dst as usize].High, 0, "emulated high ({})", c.name);
+                }
+
+                if patches_sse4a() {
+                    assert_eq!(*(insn_at as *const u8), 0xE9, "expected jmp patch for {}", c.name);
+                    let run: extern "system" fn(*mut State) = std::mem::transmute(page);
+                    let mut state = State {
+                        dst: dst_in,
+                        src: src_in,
+                        s2: 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210,
+                        s3: 0x1111_2222_3333_4444_5555_6666_7777_8888,
+                        flags_in: 0x0202 | 0x08D5, // IF + CF,PF,AF,ZF,SF,OF set
+                        flags_out: 0,
+                    };
+                    run(&raw mut state);
+                    assert_eq!(state.dst as u64, expected_low, "stub low ({})", c.name);
+                    assert_eq!(state.dst >> 64, 0, "stub high ({})", c.name);
+                    assert_eq!(state.s2, 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210, "s2 clobbered ({})", c.name);
+                    assert_eq!(state.s3, 0x1111_2222_3333_4444_5555_6666_7777_8888, "s3 clobbered ({})", c.name);
+                    assert_eq!(state.flags_out & 0x08D5, 0x08D5, "flags clobbered ({})", c.name);
+                }
+                VirtualFree(page as *mut _, 0, MEM_RELEASE);
+            }
+        }
     }
 }

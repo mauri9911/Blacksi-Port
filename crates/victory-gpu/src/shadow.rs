@@ -48,6 +48,9 @@ pub(crate) struct Shadow {
     /// a range holds in part cannot say so in `copied`. Locked inside
     /// `copied`'s lock.
     ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// Seqlock-protected atomic mirror of `ranged` for lock-free `nothing_new_in` fast-path.
+    ranged_seq: AtomicU64,
+    ranged_fast: [AtomicU64; 6],
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -120,7 +123,7 @@ struct Card {
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
     /// the card, after each submission that declares some.
-    before: Mutex<Option<ID3D12Resource>>,
+    before: std::sync::OnceLock<ID3D12Resource>,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
@@ -790,21 +793,37 @@ fn copy_parallel_bytes() -> usize {
 /// # Safety
 /// Both ranges are valid for `len` bytes and do not overlap.
 #[inline]
-unsafe fn copy_fast(src: *const u8, dst: *mut u8, len: usize) {
+unsafe fn copy_fast_batch(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     if len >= (64 << 10) && nt_copy_on() && std::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 checked above; caller guarantees valid non-overlapping ranges.
-        unsafe { copy_stream_avx2(src, dst, len) };
-        return;
+        // SAFETY: AVX2 checked above; caller guarantees valid non-overlapping ranges and will call sfence_nt().
+        unsafe { copy_stream_avx2_nofence(src, dst, len) };
+        return true;
     }
     // SAFETY: caller guarantees valid non-overlapping ranges.
     unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+    false
+}
+
+#[inline]
+fn sfence_nt() {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+}
+
+#[inline]
+unsafe fn copy_fast(src: *const u8, dst: *mut u8, len: usize) {
+    if unsafe { copy_fast_batch(src, dst, len) } {
+        sfence_nt();
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn copy_stream_avx2(mut src: *const u8, mut dst: *mut u8, mut len: usize) {
-    use std::arch::x86_64::{_mm256_loadu_si256, _mm256_stream_si256, _mm_sfence, __m256i};
+unsafe fn copy_stream_avx2_nofence(mut src: *const u8, mut dst: *mut u8, mut len: usize) {
+    use std::arch::x86_64::{_mm256_loadu_si256, _mm256_stream_si256, __m256i};
     let misalign = (dst as usize) & 31;
     if misalign != 0 {
         let head = (32 - misalign).min(len);
@@ -831,7 +850,6 @@ unsafe fn copy_stream_avx2(mut src: *const u8, mut dst: *mut u8, mut len: usize)
     if len > 0 {
         unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
     }
-    _mm_sfence();
 }
 
 /// Copies of memory (from, to, bytes: apart), on several threads if they are
@@ -842,9 +860,13 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
         wide(copy_jobs(copies));
         return;
     }
+    let mut used_nt = false;
     for (src, dst, len) in copies {
         // SAFETY: the caller's ranges.
-        unsafe { copy_fast(src as *const u8, dst as *mut u8, len) };
+        used_nt |= unsafe { copy_fast_batch(src as *const u8, dst as *mut u8, len) };
+    }
+    if used_nt {
+        sfence_nt();
     }
 }
 
@@ -1882,10 +1904,14 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
         let group = std::mem::take(group);
         if !group.is_empty() {
             jobs.push(Box::new(move || {
+                let mut used_nt = false;
                 for (src, dst, len) in group {
                     // SAFETY: the caller's ranges: a host copy's mapping and
                     // its snapshot, which do not overlap.
-                    unsafe { copy_fast(src as *const u8, dst as *mut u8, len) };
+                    used_nt |= unsafe { copy_fast_batch(src as *const u8, dst as *mut u8, len) };
+                }
+                if used_nt {
+                    sfence_nt();
                 }
             }));
         }
@@ -2965,7 +2991,7 @@ impl Drop for Shadow {
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             }
-            if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
+            if card.before.get().is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
         }
@@ -3439,6 +3465,8 @@ impl Shadow {
             len,
             copied: Mutex::new(vec![0; pages as usize]),
             ranged: Mutex::default(),
+            ranged_seq: AtomicU64::new(0),
+            ranged_fast: [const { AtomicU64::new(0) }; 6],
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: AtomicBool::new(false),
@@ -3791,11 +3819,18 @@ impl Shadow {
         if !crate::host::read_into((start + at) as *const u8, title) {
             return 0;
         }
-        let was = title.clone();
-        if !merge_piece(now, held, title) {
-            return 0;
+        thread_local! {
+            static RELAY_WAS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        put_changed(start + at, &was, title)
+        RELAY_WAS.with(|cell| {
+            let mut was = cell.borrow_mut();
+            was.clear();
+            was.extend_from_slice(title);
+            if !merge_piece(now, held, title) {
+                return 0;
+            }
+            put_changed(start + at, &was, title)
+        })
     }
 
     /// The 64 KiB pieces (cut at multiples of 64 KiB of title memory) of
@@ -4247,6 +4282,18 @@ impl Shadow {
         {
             return false;
         }
+        // Lock-free fast-path: if `ranged_fast` covers `[from, to)` and no write in the
+        // journal is newer than that asking, skip both `copied.lock()` and `ranged.lock()`.
+        let fast_ranged = self.ranged_lockfree(from, to);
+        if fast_ranged != 0 && crate::watch::nothing_new_ranged(j, from, to, fast_ranged) {
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::Checked, (to - from) as u64);
+                add(C::Unchanged, (to - from) as u64);
+            }
+            return true;
+        }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let same = crate::watch::nothing_new_in(j, from, to, start / PAGE, &copied, self.ranged(from, to));
         #[cfg(feature = "diagnostics")]
@@ -4256,6 +4303,33 @@ impl Shadow {
             add(C::Unchanged, (to - from) as u64);
         }
         same
+    }
+
+    /// Lock-free seqlock read of `ranged_fast` (returns 0 on contention or miss).
+    #[inline]
+    fn ranged_lockfree(&self, from: usize, to: usize) -> u64 {
+        let s1 = self.ranged_seq.load(Ordering::Acquire);
+        if s1 == 0 || (s1 & 1) != 0 {
+            return 0;
+        }
+        let f0 = self.ranged_fast[0].load(Ordering::Relaxed) as usize;
+        let t0 = self.ranged_fast[1].load(Ordering::Relaxed) as usize;
+        let a0 = self.ranged_fast[2].load(Ordering::Relaxed);
+        let f1 = self.ranged_fast[3].load(Ordering::Relaxed) as usize;
+        let t1 = self.ranged_fast[4].load(Ordering::Relaxed) as usize;
+        let a1 = self.ranged_fast[5].load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        if self.ranged_seq.load(Ordering::Relaxed) != s1 {
+            return 0;
+        }
+        let mut best = 0u64;
+        if f0 <= from && to <= t0 {
+            best = best.max(a0);
+        }
+        if f1 <= from && to <= t1 {
+            best = best.max(a1);
+        }
+        best
     }
 
     /// The latest asking after which a range that holds `[from, to)` was
@@ -4365,48 +4439,90 @@ impl Shadow {
         // copies, every frame. A range that was taken whole, and not written
         // since, is as it was.
         let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
+        // Fast-path: range was already taken whole and nothing in `[from, to)` was written.
+        if ranged != 0 && written.is_empty() {
+            return 0;
+        }
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
+        let first_page = from / PAGE;
         let last = (to - 1) / PAGE;
-        for page in from / PAGE..=last {
-            let write = match writes.peek() {
-                Some(&&(p, w)) if p == page => {
-                    writes.next();
-                    w
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        if ranged != 0 {
+            // Sparse scan: every page not in `written` has `write == 0 <= ranged` and `taken >= ranged > 0`,
+            // so only pages listed in `written` can be stale.
+            let mut prev_page: Option<usize> = None;
+            for &(page, write) in written {
+                if page < first_page || page > last {
+                    continue;
                 }
-                _ => 0,
-            };
-            let at = &mut copied[page - base];
-            let taken = (*at).max(ranged);
-            if taken == 0 || write > taken {
-                // A page only partly in the range is copied in part: it
-                // stays stale for the rest.
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                    *at = now;
-                }
-                // Cut where pages taken before meet pages never taken.
-                let again = taken != 0;
-                if again {
+                let at = &mut copied[page - base];
+                let taken = (*at).max(ranged);
+                if write > taken {
+                    if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                        *at = now;
+                    }
                     again_at.push((page, taken));
+                    if let Some((first, known)) = run
+                        && prev_page != Some(page - 1)
+                    {
+                        runs.push(((first * PAGE).max(from), ((prev_page.unwrap() + 1) * PAGE).min(to), known));
+                        run = None;
+                    }
+                    run.get_or_insert((page, true));
+                    prev_page = Some(page);
                 }
-                if let Some((first, known)) = run
-                    && known != again
-                {
+            }
+            if let Some((first, known)) = run {
+                runs.push(((first * PAGE).max(from), ((prev_page.unwrap() + 1) * PAGE).min(to), known));
+            }
+            if runs.is_empty() {
+                return 0;
+            }
+        } else {
+            for page in first_page..=last {
+                let write = match writes.peek() {
+                    Some(&&(p, w)) if p == page => {
+                        writes.next();
+                        w
+                    }
+                    _ => 0,
+                };
+                let at = &mut copied[page - base];
+                let taken = *at;
+                if taken == 0 || write > taken {
+                    // A page only partly in the range is copied in part: it
+                    // stays stale for the rest.
+                    if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                        *at = now;
+                    }
+                    // Cut where pages taken before meet pages never taken.
+                    let again = taken != 0;
+                    if again {
+                        again_at.push((page, taken));
+                    }
+                    if let Some((first, known)) = run
+                        && known != again
+                    {
+                        runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+                        run = None;
+                    }
+                    run.get_or_insert((page, again));
+                } else if let Some((first, known)) = run.take() {
                     runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
-                    run = None;
                 }
-                run.get_or_insert((page, again));
-            } else if let Some((first, known)) = run.take() {
-                runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+            }
+            // Cut to the range: next to it shaders may be writing the copy.
+            if let Some((first, known)) = run {
+                runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
             }
         }
-        // Cut to the range: next to it shaders may be writing the copy.
-        if let Some((first, known)) = run {
-            runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
-        }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        let runs = if again_at.is_empty() {
+            runs
+        } else {
+            by_parts(runs, &again_at, &crate::watch::parts_written(&again_at))
+        };
         let bytes = self.take_all(runs);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
@@ -4415,6 +4531,16 @@ impl Shadow {
             if to - from >= ranged[1].1 - ranged[1].0 {
                 ranged[1] = (from, to, now);
             }
+            let seq = self.ranged_seq.load(Ordering::Relaxed);
+            self.ranged_seq.store(seq.wrapping_add(1), Ordering::Release);
+            std::sync::atomic::fence(Ordering::Release);
+            self.ranged_fast[0].store(ranged[0].0 as u64, Ordering::Relaxed);
+            self.ranged_fast[1].store(ranged[0].1 as u64, Ordering::Relaxed);
+            self.ranged_fast[2].store(ranged[0].2, Ordering::Relaxed);
+            self.ranged_fast[3].store(ranged[1].0 as u64, Ordering::Relaxed);
+            self.ranged_fast[4].store(ranged[1].1 as u64, Ordering::Relaxed);
+            self.ranged_fast[5].store(ranged[1].2, Ordering::Relaxed);
+            self.ranged_seq.store(seq.wrapping_add(2), Ordering::Release);
         }
         bytes
     }
@@ -4504,9 +4630,11 @@ impl Shadow {
                     self.copy(from, to);
                     continue;
                 }
-                title.resize(to - from, 0);
+                if title.len() < to - from {
+                    title.resize(to - from, 0);
+                }
                 // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+                crate::host::copy_mapped_zeroed(title.as_mut_ptr(), from as *const u8, to - from);
                 let mut at = from;
                 while at < to {
                     let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
@@ -4543,16 +4671,18 @@ impl Shadow {
             }
             return self.copy(from, to);
         };
-        let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        let whole = !known && card.before.get().is_none();
         let start = self.start as usize;
         TITLE.with_borrow_mut(|title| {
-            title.resize(PAGE, 0);
+            if title.len() < PAGE {
+                title.resize(PAGE, 0);
+            }
             let mut at = from;
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
                 let title = &mut title[..n];
                 // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                crate::host::copy_mapped_zeroed(title.as_mut_ptr(), at as *const u8, n);
                 // SAFETY: inside the mapping of the copy's CPU side, which
                 // nothing else reads or writes there (the card copies from
                 // it): no shader's range holds it, and the parts of a
@@ -4703,10 +4833,9 @@ impl Shadow {
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
     /// card side's bytes from before if made yet, and their size.
-    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
+    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<&ID3D12Resource>, u64)> {
         let card = self.card.as_ref()?;
-        let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Some((&card.staging, before, card.size))
+        Some((&card.staging, card.before.get(), card.size))
     }
 
     /// Shader writes are declared for a copy in the card's memory: makes
@@ -4718,15 +4847,18 @@ impl Shadow {
         let Some(card) = &self.card else {
             return false;
         };
-        let mut before = card.before.lock().unwrap_or_else(|e| e.into_inner());
-        if before.is_some() {
+        if card.before.get().is_some() {
             return false;
         }
-        *before = make(card.size);
-        if before.is_some() {
+        let Some(made) = make(card.size) else {
+            return false;
+        };
+        if card.before.set(made).is_ok() {
             CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);
+            true
+        } else {
+            false
         }
-        before.is_some()
     }
 
     /// The declared range `[address, end)` as the compare on the card
@@ -4939,7 +5071,7 @@ impl Shadow {
         if card {
             shadow.card = Some(Card {
                 staging: none(),
-                before: Mutex::default(),
+                before: std::sync::OnceLock::new(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
@@ -5096,7 +5228,7 @@ mod land_tests {
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
         shadow.card = Some(Card {
             staging: buffer,
-            before: Mutex::default(),
+            before: std::sync::OnceLock::new(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
                 touched: Default::default(),
@@ -5541,7 +5673,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 );
                 let card = Card {
                     staging: buffer,
-                    before: Mutex::default(),
+                    before: std::sync::OnceLock::new(),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
                 touched: Default::default(),
@@ -5770,7 +5902,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
         staging,
-        before: Mutex::default(),
+        before: std::sync::OnceLock::new(),
         dirty: Mutex::default(),
         sent: Mutex::default(),
         touched: Default::default(),
@@ -5860,7 +5992,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
                 staging: buffer,
-                before: Mutex::default(),
+                before: std::sync::OnceLock::new(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),

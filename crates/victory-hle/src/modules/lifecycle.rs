@@ -96,6 +96,108 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 /// The window procedure a title window had before ours.
 const TITLE_PROC: PCWSTR = w!("victory.wndproc");
 
+#[repr(C)]
+struct MonitorInfo {
+    cb_size: u32,
+    rc_monitor: RECT,
+    rc_work: RECT,
+    flags: u32,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetProcessDPIAware() -> i32;
+    fn MonitorFromWindow(hwnd: HWND, flags: u32) -> *mut c_void;
+    fn GetMonitorInfoW(monitor: *mut c_void, info: *mut MonitorInfo) -> i32;
+}
+
+fn fullscreen_wanted() -> bool {
+    std::env::var_os("VICTORY_FULLSCREEN").is_some_and(|v| v == "1")
+}
+
+fn ensure_dpi_aware() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: Win32 process-wide DPI awareness setup; safe to call before creating windows.
+        unsafe {
+            SetProcessDPIAware();
+        }
+    });
+}
+
+static WINDOWED: Mutex<Option<(usize, isize, isize, RECT)>> = Mutex::new(None);
+
+fn set_fullscreen(hwnd: HWND, on: bool) {
+    if hwnd.is_null() {
+        return;
+    }
+    let mut state = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+    let key = hwnd as usize;
+    if on {
+        if state.as_ref().is_some_and(|&(h, ..)| h == key) {
+            return;
+        }
+        // SAFETY: `hwnd` is a top-level window of this process.
+        unsafe {
+            let style = wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE);
+            let ex_style = wm::GetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE);
+            let mut rect = RECT::default();
+            if wm::GetWindowRect(hwnd, &mut rect) == 0 {
+                return;
+            }
+            let monitor = MonitorFromWindow(hwnd, 2);
+            let mut info = MonitorInfo {
+                cb_size: size_of::<MonitorInfo>() as u32,
+                rc_monitor: RECT::default(),
+                rc_work: RECT::default(),
+                flags: 0,
+            };
+            if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
+                return;
+            }
+            *state = Some((key, style, ex_style, rect));
+            let r = info.rc_monitor;
+            wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, (wm::WS_POPUP | wm::WS_VISIBLE) as isize);
+            wm::SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                wm::SWP_FRAMECHANGED | wm::SWP_SHOWWINDOW | wm::SWP_NOOWNERZORDER,
+            );
+        }
+    } else if let Some((h, style, ex_style, rect)) = state.take()
+        && h == key
+    {
+        // SAFETY: restoring the exact style and rect saved above for `hwnd`.
+        unsafe {
+            wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, style);
+            wm::SetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE, ex_style);
+            let show = if style & (wm::WS_VISIBLE as isize) != 0 { wm::SWP_SHOWWINDOW } else { 0 };
+            wm::SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOOWNERZORDER | show,
+            );
+        }
+    }
+}
+
+fn toggle_fullscreen(hwnd: HWND) {
+    let is_fs = WINDOWED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|&(h, ..)| h == hwnd as usize);
+    set_fullscreen(hwnd, !is_fs);
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -110,6 +212,7 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
+    ensure_dpi_aware();
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
@@ -118,6 +221,9 @@ pub extern "system" fn CreateWindowExW(
         )
     };
     hook(hwnd);
+    if parent.is_null() && fullscreen_wanted() {
+        set_fullscreen(hwnd, true);
+    }
     hwnd
 }
 
@@ -136,6 +242,7 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
+    ensure_dpi_aware();
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
@@ -144,6 +251,9 @@ pub extern "system" fn CreateWindowExA(
         )
     };
     hook(hwnd);
+    if parent.is_null() && fullscreen_wanted() {
+        set_fullscreen(hwnd, true);
+    }
     hwnd
 }
 
@@ -246,6 +356,20 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == wm::WM_SETCURSOR
+        && (lparam as u16) == wm::HTCLIENT as u16
+        && super::gameinput::mnk::enabled()
+        && unsafe { wm::GetForegroundWindow() } == hwnd
+    {
+        unsafe {
+            wm::SetCursor(if super::gameinput::mnk::cursor_captured() {
+                std::ptr::null_mut()
+            } else {
+                wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)
+            });
+        }
+        return 1;
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -261,11 +385,19 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
+    if message == wm::WM_KEYDOWN && wparam == 0x7A && (lparam & (1 << 30)) == 0 {
+        toggle_fullscreen(hwnd);
+        return 0;
+    }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
         if message == wm::WM_NCDESTROY {
             wm::RemovePropW(hwnd, TITLE_PROC);
+            let mut state = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+            if state.as_ref().is_some_and(|&(h, ..)| h == hwnd as usize) {
+                *state = None;
+            }
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
@@ -618,5 +750,36 @@ mod tests {
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());
         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+    }
+
+    #[test]
+    fn f11_toggles_borderless_fullscreen_and_restores_style() {
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("fs"),
+            wm::WS_OVERLAPPEDWINDOW,
+            100,
+            100,
+            640,
+            360,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        // SAFETY: window owned by this thread; destroyed at end of test.
+        unsafe {
+            let before_style = wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE);
+            wm::SendMessageW(hwnd, wm::WM_KEYDOWN, 0x7A, 0);
+            let fs_style = wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE);
+            assert_ne!(fs_style & (wm::WS_POPUP as isize), 0, "F11 enables WS_POPUP");
+            wm::SendMessageW(hwnd, wm::WM_KEYDOWN, 0x7A, 0);
+            let after_style = wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE);
+            assert_eq!(after_style, before_style, "second F11 restores original style");
+            wm::DestroyWindow(hwnd);
+        }
     }
 }

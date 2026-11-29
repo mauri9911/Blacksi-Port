@@ -163,9 +163,13 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
 pub(super) fn give_back(memory: Memory) {
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    // Keep the largest staging buffers and evict the smallest first to avoid
+    // CreateCommittedResource stalls on large submissions.
+    spare.sort_by_key(|m| m.size);
+    let mut total: u64 = spare.iter().map(|m| m.size).sum();
+    let limit = kept();
+    while total > limit && !spare.is_empty() {
+        total -= spare.remove(0).size;
     }
 }
 
@@ -230,17 +234,32 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let one = |i: usize| {
         let (from, ranges, to) = work[i];
         let mut to = to as *mut [u32; 2];
+        // Buffer 128 pairs (1 KiB = 16 cache lines) in L1 before flushing to WC
+        // upload memory so PCIe write-combining buffers always issue full bursts.
+        let mut buf = [[0u32; 2]; 128];
+        let mut buffered = 0usize;
         for &(a, b) in ranges.iter().filter(|r| short(r)) {
             for offset in (a..b).step_by(4) {
                 // SAFETY: inside the copy's mapping (its CPU side, which
                 // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
-                unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
+                // ranges).
+                let word = unsafe { ((from + offset) as *const u32).read_unaligned() };
+                buf[buffered] = [offset as u32, word];
+                buffered += 1;
+                if buffered == buf.len() {
+                    // SAFETY: `to` has room for every pair in this work slice.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(buf.as_ptr(), to, buffered);
+                        to = to.add(buffered);
+                    }
+                    buffered = 0;
                 }
+            }
+        }
+        if buffered > 0 {
+            // SAFETY: `to` has room for every remaining pair.
+            unsafe {
+                std::ptr::copy_nonoverlapping(buf.as_ptr(), to, buffered);
             }
         }
     };

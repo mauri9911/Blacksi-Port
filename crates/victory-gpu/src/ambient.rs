@@ -461,11 +461,23 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
+    // Drop uninitialized screen-probe garbage before clamping:
+    // - Magenta/violet/purple foliage & deep-blue (tightened so purple vegetation
+    //   never survives even without VICTORY_AMBIENT_ONCE)
+    // - Acid green & electric cyan (VIctory-NVIDIA#48 / El1xr#129)
+    if (was.g < 0.72 * min(was.r, was.b) && max(was.r, was.b) > 0.01) was = 0.0;
+    if (was.b > 1.8 * was.g && was.b > was.r && was.b > 0.01) was = 0.0;
+    if (was.g > 2.2 * max(was.r, was.b) && was.g > 0.01) was = 0.0;
+    if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.01) was = 0.0;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
+    // Reject residual off-hue probe patches (tightened hue check, keeps `found` shadows intact).
+    float3 hue_was = was / max(dot(was, LUMA), 1e-6);
+    float3 hue_now = found / max(dot(found, LUMA), 1e-6);
+    was *= saturate((0.95 - length(hue_was - hue_now)) / 0.35);
     float3 now = max(was, found);
     light[p] = pack(now);
     if (once > 0.0) {
