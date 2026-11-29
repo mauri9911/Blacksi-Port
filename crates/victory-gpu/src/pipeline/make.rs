@@ -103,6 +103,13 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
         return Some("ray activation shader without BVH, left out");
     }
+    // On 32-lane hosts (NVIDIA) CS_CollectTriangles_Meshlets is dropped; skipping
+    // CS_UpdateDecalArgs avoids drawing uninitialized decal triangles (night blotches on clothes/skin).
+    static SKIP_DECAL_ARGS: OnceLock<bool> = OnceLock::new();
+    let skip_decals = *SKIP_DECAL_ARGS.get_or_init(|| std::env::var_os("VICTORY_DECAL_ARGS").is_none_or(|v| v != "1"));
+    if skip_decals && victory_shader::emit::host_max_wave() == 32 && named(shaders, b"CS_UpdateDecalArgs") {
+        return Some("draws decals from a triangle collector this host drops, left out");
+    }
     None
 }
 
