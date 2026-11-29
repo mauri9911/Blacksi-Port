@@ -108,6 +108,9 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    /// 32- to 64-bit float: a plain double operation, unlike the integer conversions to
+    /// doubles (which need the double extensions flag).
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -1257,7 +1260,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "benchmark: cargo test --release -p victory-shader bitcode -- --ignored --nocapture"]
+    #[ignore = "benchmark: cargo test --release -p vilocity-shader bitcode -- --ignored --nocapture"]
     fn bench_write() {
         for (regs, stages, read) in [(64, 64, 64), (128, 256, 32), (256, 512, 256)] {
             let m = synthetic(regs, stages, read);

@@ -725,7 +725,7 @@ fn translated_shaders_draw_as_pc_ones() {
             return;
         }
     };
-    let dir = std::env::temp_dir().join(format!("victory-diff-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vilocity-diff-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let k = [0.75f32, -1.5, 2.0, 0.125].map(f32::to_bits);
     let texels: Vec<[f32; 4]> = (0..16)
@@ -884,7 +884,7 @@ fn translated_mesh_shaders_draw_as_pc_ones() {
             return;
         }
     };
-    let dir = std::env::temp_dir().join(format!("victory-diff-ms-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vilocity-diff-ms-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let k = [0.75f32, -1.5, 2.0, 0.125].map(f32::to_bits);
     let draw = |roots, mesh_groups| Draw {
@@ -1004,7 +1004,7 @@ fn float_semantics_are_the_consoles() {
             return;
         }
     };
-    let dir = std::env::temp_dir().join(format!("victory-float-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vilocity-float-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let src = r#"[RootSignature(RS)] [numthreads(4, 1, 1)]
         void cs(uint i : SV_GroupIndex) {
@@ -1096,7 +1096,7 @@ fn translated_compute_matches_pc() {
             return;
         }
     };
-    let dir = std::env::temp_dir().join(format!("victory-diff-cs-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vilocity-diff-cs-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let k = [0.75f32, -1.5, 2.0, 0.125].map(f32::to_bits);
     let texels: Vec<[f32; 4]> = (0..16)
@@ -1268,7 +1268,24 @@ fn translated_compute_matches_pc() {
             };
             roots.push((1 + n as u32, Root::View { srv, data }));
         }
-        let ours = host.dispatch(&root_t, &pso_t, &dispatch(roots));
+        // A buffer of halves the translated program moves as unsigned
+        // integers is shown to it as its unsigned twin, as the host does
+        // (`HostShader::half_views`); the PC program keeps the float view.
+        let twins: Vec<View> = views
+            .iter()
+            .map(|&v| match v {
+                View::HalfUav(n) if !cs_c.half_views.is_empty() => View::HalfUintUav(n),
+                v => v,
+            })
+            .collect();
+        let ours = host.dispatch(
+            &root_t,
+            &pso_t,
+            &Dispatch {
+                views: &twins,
+                ..dispatch(roots)
+            },
+        );
         if name.starts_with("terminates") {
             match ours {
                 Ok(_) => eprintln!("{name}: finished"),
