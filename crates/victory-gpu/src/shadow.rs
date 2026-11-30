@@ -2450,6 +2450,17 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
             break;
         }
         let first = i;
+        // Eight at a time while all eight differ (a byte loop here was most
+        // of a frame's refresh time over whole changed pages).
+        while i + 8 <= n {
+            let x = u64::from_ne_bytes(now[i..i + 8].try_into().unwrap())
+                ^ u64::from_ne_bytes(was[i..i + 8].try_into().unwrap());
+            // A zero byte of `x` is an equal byte.
+            if x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080 != 0 {
+                break;
+            }
+            i += 8;
+        }
         while i < n && now[i] != was[i] {
             i += 1;
         }
@@ -3065,7 +3076,7 @@ mod merge_tests {
     #[test]
     fn changed_runs_are_exactly_the_bytes_that_differ() {
         let was: Vec<u8> = (0..300u32).map(|i| (i * 13 + 5) as u8).collect();
-        for changes in [vec![], vec![0], vec![299], vec![7, 8, 9], vec![7, 9], vec![15, 16, 17, 23, 24, 64, 65, 66, 67, 68, 69, 70, 71, 72, 298, 299]] {
+        for changes in [vec![], vec![0], vec![299], vec![7, 8, 9], vec![7, 9], vec![15, 16, 17, 23, 24, 64, 65, 66, 67, 68, 69, 70, 71, 72, 298, 299], (20..200).filter(|&i| i != 101).collect(), (3..300).collect()] {
             let mut now = was.clone();
             for &at in &changes {
                 now[at] ^= 0x41;
