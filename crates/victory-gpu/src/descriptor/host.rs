@@ -1861,7 +1861,7 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
             .unwrap_or(DYNAMIC << 2)
     });
     if null < PORTABLE_VIEWS {
-        return DYNAMIC;
+        return DYNAMIC + (DYNAMIC >> 1);
     }
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }

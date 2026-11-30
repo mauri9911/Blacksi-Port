@@ -329,6 +329,17 @@ impl Module {
         }
     }
 
+    /// `x` where `v` is `0 - x` (an integer negation); `None` for anything else.
+    pub fn negated(&self, v: V) -> Option<V> {
+        match v {
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Bin(Bin::Sub, z, x) if self.int_value(z) == Some(0) => Some(x),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {

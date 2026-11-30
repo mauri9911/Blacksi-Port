@@ -10039,11 +10039,11 @@ impl Meter {
         let text = if mult > 1 {
             let fg = fps * f64::from(mult);
             format!(
-                "Secret Americas | Blacksi Port v2.0.0 | {fps:.0} fps (FG {fg:.0} fps {mult}x) {ms:.1} ms/frame {draws:.0} draws/frame"
+                "Secret Americas | Blacksi Port v2.1.0 | {fps:.0} fps (FG {fg:.0} fps {mult}x) {ms:.1} ms/frame {draws:.0} draws/frame"
             )
         } else {
             format!(
-                "Secret Americas | Blacksi Port v2.0.0 | {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"
+                "Secret Americas | Blacksi Port v2.1.0 | {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"
             )
         };
         if let Ok(path) = std::env::var("VICTORY_TELEMETRY_FILE") {
