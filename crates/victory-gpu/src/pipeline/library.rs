@@ -79,6 +79,30 @@ pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BLOB: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SAVED: AtomicU64 = AtomicU64::new(0);
 
+/// Pipelines made while a save held the library, stored by the next save so
+/// frame makers never stall on a 200+ MB serialisation (`VICTORY_LIBRARY_DEFER=0` disables).
+struct Pending(Vec<(String, ID3D12PipelineState)>);
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Pending {}
+static PENDING: Mutex<Pending> = Mutex::new(Pending(Vec::new()));
+static DEFERRED: AtomicU64 = AtomicU64::new(0);
+static STORES_WAITED_US: AtomicU64 = AtomicU64::new(0);
+
+fn defer() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_DEFER").is_none_or(|v| v != "0"))
+}
+
+fn store(library: &Library, name: &str, pso: &ID3D12PipelineState) {
+    let wide = HSTRING::from(name);
+    let _call = call("store", name);
+    // SAFETY: a live pipeline; a name already stored (a description that
+    // differs) is refused, which leaves the library as it was.
+    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok() {
+        library.added.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Whether the library's file is mapped ([`Blob`]) and saved through a
 /// mapping. On by default; `VICTORY_LIBRARY_MAP=0` uses buffers, as before.
 fn mapped() -> bool {
@@ -621,13 +645,22 @@ pub(crate) fn pipeline(
         )
     });
     let _all = one_call();
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-    let _call = call("store", name);
-    // SAFETY: a live pipeline; a name already stored (a description that
-    // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
-        library.added.fetch_add(1, Ordering::Relaxed);
-    }
+    let asked = std::time::Instant::now();
+    let _stores = match library.saving.try_read() {
+        Ok(stores) => stores,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) if defer() => {
+            PENDING.lock().unwrap_or_else(|e| e.into_inner()).0.push((name.to_owned(), pso.clone()));
+            DEFERRED.fetch_add(1, Ordering::Relaxed);
+            return Ok(pso);
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+            STORES_WAITED_US.fetch_add(asked.elapsed().as_micros() as u64, Ordering::Relaxed);
+            stores
+        }
+    };
+    store(library, name, &pso);
     Ok(pso)
 }
 
@@ -694,10 +727,19 @@ pub(crate) fn save(now: bool) {
     // added: the library on disk is then what it was, and only the early
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
     // of the library again: run 60's second save).
+    let mut held_ms = 0.0;
     let bytes = {
         let _all = one_call();
+        let pending = std::mem::take(&mut PENDING.lock().unwrap_or_else(|e| e.into_inner()).0);
+        if !pending.is_empty() {
+            let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+            for (name, pso) in &pending {
+                store(library, name, pso);
+            }
+        }
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
+        let held = std::time::Instant::now();
         let added = library.added.load(Ordering::Relaxed);
         if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
             return;
@@ -715,6 +757,7 @@ pub(crate) fn save(now: bool) {
             }
             library.added.store(0, Ordering::Relaxed);
             SAVED.store(size as u64, Ordering::Relaxed);
+            held_ms = held.elapsed().as_secs_f64() * 1e3;
             size
         }
     };
@@ -747,6 +790,9 @@ pub(crate) fn save(now: bool) {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            held_ms = format!("{held_ms:.0}"),
+            stores_deferred = DEFERRED.swap(0, Ordering::Relaxed),
+            stores_waited_ms = STORES_WAITED_US.swap(0, Ordering::Relaxed) / 1000,
             "host pipeline library saved"
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),

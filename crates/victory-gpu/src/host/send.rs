@@ -207,6 +207,18 @@ const RUNS_AT_A_TIME: usize = 4096;
 const COPY_TASK_BYTES: usize = 128 << 10;
 /// Minimum total long-run copy bytes to parallelize when there is no scatter work.
 const PARALLEL_COPY_MIN_BYTES: u64 = 256 << 10;
+/// Minimum number of long runs to parallelize even when each is small.
+const PARALLEL_COPY_MIN_RUNS: usize = 64;
+/// Minimum bytes for the many-small-runs path to create at least two tasks.
+const PARALLEL_COPY_SMALL_BYTES: u64 = COPY_TASK_BYTES as u64 + 1;
+
+fn parallel_copy_work(beside: bool, moves: usize, total_run_bytes: u64, scatter: bool) -> bool {
+    !beside
+        && moves > 0
+        && (scatter
+            || total_run_bytes >= PARALLEL_COPY_MIN_BYTES
+            || (moves >= PARALLEL_COPY_MIN_RUNS && total_run_bytes >= PARALLEL_COPY_SMALL_BYTES))
+}
 /// Minimum copy length to bypass L3 cache with non-temporal AVX2 streaming
 /// stores when writing into CPU-cached (`VICTORY_SEND_WB=1`) upload memory.
 const STREAM_COPY_MIN_BYTES: usize = 4096;
@@ -251,14 +263,68 @@ unsafe fn stream_copy_avx2(src: *const u8, dst: *mut u8, len: usize) {
     }
 }
 
-/// Copies `len` bytes from `src` to `dst`, bypassing cache via AVX2 streaming
-/// stores when `stream && len >= STREAM_COPY_MIN_BYTES`. Returns whether
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn stream_copy_avx512(src: *const u8, dst: *mut u8, len: usize) {
+    use std::arch::x86_64::*;
+    let mut off = 0usize;
+    let mis = (dst as usize) & 63;
+    if mis != 0 {
+        let head = (64 - mis).min(len);
+        // SAFETY: caller guarantees valid non-overlapping `src` and `dst` of `len` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, head) };
+        off = head;
+    }
+    while off + 256 <= len {
+        // SAFETY: `off + 256 <= len` and `dst.add(off)` is 64-byte aligned.
+        unsafe {
+            let v0 = _mm512_loadu_si512(src.add(off).cast());
+            let v1 = _mm512_loadu_si512(src.add(off + 64).cast());
+            let v2 = _mm512_loadu_si512(src.add(off + 128).cast());
+            let v3 = _mm512_loadu_si512(src.add(off + 192).cast());
+            _mm512_stream_si512(dst.add(off).cast(), v0);
+            _mm512_stream_si512(dst.add(off + 64).cast(), v1);
+            _mm512_stream_si512(dst.add(off + 128).cast(), v2);
+            _mm512_stream_si512(dst.add(off + 192).cast(), v3);
+        }
+        off += 256;
+    }
+    while off + 64 <= len {
+        // SAFETY: `off + 64 <= len` and `dst.add(off)` is 64-byte aligned.
+        unsafe {
+            let v = _mm512_loadu_si512(src.add(off).cast());
+            _mm512_stream_si512(dst.add(off).cast(), v);
+        }
+        off += 64;
+    }
+    if off < len {
+        // SAFETY: remaining tail within `len`.
+        unsafe { std::ptr::copy_nonoverlapping(src.add(off), dst.add(off), len - off) };
+    }
+}
+
+/// Copies `len` bytes from `src` to `dst`, bypassing cache via AVX-512 / AVX2
+/// streaming stores when `stream && len >= STREAM_COPY_MIN_BYTES`. Returns whether
 /// non-temporal stores were issued (requiring [`stream_fence`] afterwards).
 unsafe fn copy_upload(src: *const u8, dst: *mut u8, len: usize, stream: bool) -> bool {
     #[cfg(target_arch = "x86_64")]
     if stream && len >= STREAM_COPY_MIN_BYTES {
-        static HAS_AVX2: OnceLock<bool> = OnceLock::new();
-        if *HAS_AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2")) {
+        static SIMD_LEVEL: OnceLock<u8> = OnceLock::new();
+        let level = *SIMD_LEVEL.get_or_init(|| {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                2
+            } else if std::arch::is_x86_feature_detected!("avx2") {
+                1
+            } else {
+                0
+            }
+        });
+        if level == 2 {
+            // SAFETY: AVX-512F detected, non-overlapping slices of `len` bytes.
+            unsafe { stream_copy_avx512(src, dst, len) };
+            return true;
+        }
+        if level == 1 {
             // SAFETY: AVX2 detected, non-overlapping slices of `len` bytes.
             unsafe { stream_copy_avx2(src, dst, len) };
             return true;
@@ -385,7 +451,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         }
     };
     let stream = writeback() && !on_card();
-    let parallelize_copies = !moves.is_empty() && (!work.is_empty() || total_run_bytes >= PARALLEL_COPY_MIN_BYTES);
+    let parallelize_copies = parallel_copy_work(false, moves.len(), total_run_bytes, !work.is_empty());
     if parallelize_copies {
         let (copy_pieces, copy_tasks) = pack_copy_tasks(&moves);
         let n_scatter = work.len();

@@ -2600,6 +2600,12 @@ impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
+        self.dynamic_run(n, n).map(|(first, _)| first)
+    }
+
+    /// [`HostHeap::dynamic`] for a list's block of tables (`crate::draw::State`): the longest
+    /// free run of up to `want` slots, if one of `n` is free: its first index and length.
+    pub(crate) fn dynamic_run(&self, n: u32, want: u32) -> Option<(u32, u32)> {
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
@@ -2609,22 +2615,44 @@ impl HostHeap {
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let (next, taken) = &mut *guard;
-        let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
-            && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
+        let free = self.free.load(std::sync::atomic::Ordering::Relaxed);
+        let too_long = self.too_long.load(std::sync::atomic::Ordering::Relaxed);
+        let enough = free >= n && n < too_long;
+        let want = want.min(free).min(too_long.saturating_sub(1)).max(n) as usize;
         let n = n as usize;
-        // Search from `next` on, then from the start (extending past cursor by
-        // n - 1 so contiguous runs crossing the cursor are not missed).
         let cursor = *next as usize;
         let end = self.dynamic as usize;
-        let found = if enough { find_free_run(taken, cursor, n) } else { None };
-        let Some(first) = found else {
-            if enough {
-                self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
+        let second_end = cursor.saturating_add(want - 1).min(end);
+        let starts = (cursor..end).chain(0..second_end);
+        let mut run = 0;
+        let mut best = (0, 0);
+        let mut last = usize::MAX;
+        let mut whole = enough;
+        for at in starts.take(if enough { usize::MAX } else { 0 }) {
+            if at != last.wrapping_add(1) {
+                run = 0;
             }
-            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let times = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if times.is_power_of_two() {
-                tracing::warn!(n, times, dynamic = end, "no free dynamic descriptor slots: a table is not made");
+            last = at;
+            run = if taken[at] { 0 } else { run + 1 };
+            if run > best.1 {
+                best = (at + 1 - run, run);
+                if run == want {
+                    whole = false;
+                    break;
+                }
+            }
+        }
+        if whole {
+            self.too_long.fetch_min(best.1 as u32 + 1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let (first, len) = best;
+        if len < n {
+            static REFUSED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+            let refused = REFUSED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let in_pieces = u64::from(free as usize >= n);
+            let pieces = REFUSED[1].fetch_add(in_pieces, std::sync::atomic::Ordering::Relaxed) + in_pieces;
+            if refused.is_power_of_two() {
+                tracing::warn!(n, refused, pieces, free, longest = len, of = self.dynamic, "no free dynamic descriptor slots: a table is not made");
             }
             #[cfg(feature = "diagnostics")]
             {
@@ -2633,13 +2661,13 @@ impl HostHeap {
                 add(C::DynamicNs, started.elapsed().as_nanos() as u64);
             }
             return None;
-        };
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
-        *next = ((first + n) % end) as u32;
-        Some(self.count + first as u32)
+        taken[first..first + len].fill(true);
+        self.free.fetch_sub(len as u32, std::sync::atomic::Ordering::Relaxed);
+        *next = ((first + len) % end) as u32;
+        Some((self.count + first as u32, len as u32))
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -3879,12 +3907,25 @@ impl HostHeap {
             return;
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let (next, taken) = &mut *guard;
         let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
+        let at = at as usize;
+        if let Some(slots) = taken.get_mut(at..end) {
             let given = slots.iter().filter(|taken| **taken).count() as u32;
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             slots.fill(false);
+            let too_long = self.too_long.load(std::sync::atomic::Ordering::Relaxed);
+            if too_long != u32::MAX {
+                let most = too_long as usize;
+                let left = taken[..at].iter().rev().take(most).take_while(|t| !**t).count();
+                let right = taken[end..].iter().take(most).take_while(|t| !**t).count();
+                if left + (end - at) + right >= most {
+                    self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            if at < end && end % taken.len() == *next as usize {
+                *next = at as u32;
+            }
         }
     }
 

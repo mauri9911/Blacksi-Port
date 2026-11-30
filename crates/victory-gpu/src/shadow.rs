@@ -4514,12 +4514,15 @@ impl Shadow {
         thread_local! {
             static WRITTEN: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+        let prev = self.watched.load(Ordering::Relaxed);
+        if prev != NOT_WATCHED {
             let planned = WRITTEN.with_borrow_mut(|written| {
                 let now = crate::watch::writes_into(from, to, true, written)?;
                 // (A range whose blocks rest after a write has no guard now.)
-                let guarded = self.watched.load(Ordering::Relaxed) == GUARDED || crate::watch::guarded(from, to);
-                self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                let next = if prev == GUARDED || crate::watch::guarded(from, to) { GUARDED } else { 1 };
+                if next != prev {
+                    self.watched.store(next, Ordering::Relaxed);
+                }
                 Some(self.plan_stale(from, to, now, written))
             });
             if let Some(runs) = planned {

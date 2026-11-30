@@ -414,6 +414,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            half_views: vec![(0, 8)],
         }
     }
 

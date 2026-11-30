@@ -9177,17 +9177,25 @@ impl Batch {
         }
         let ahead = !crate::watch::kept() && spans.len() > 1;
         if ahead {
-            let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
-            crate::watch::ask_ahead(&ranges);
+            let j = crate::watch::read_journal();
+            let ranges: Vec<(usize, usize)> = spans
+                .iter()
+                .filter(|r| r.0.asked_ahead() && (!many || !r.0.nothing_new_in(&j, r.1, r.2 - r.1)))
+                .map(|r| (r.1, r.2))
+                .collect();
+            drop(j);
+            if !ranges.is_empty() {
+                crate::watch::ask_ahead(&ranges);
+            }
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         crate::shadow::wide_chunks(
             due.len(),
             move |i| due[i].refresh(),
             spans.len(),
-            32,
+            128,
             move |start, end| {
-                let mut need = [0usize; 32];
+                let mut need = [0usize; 128];
                 let mut need_len = 0usize;
                 let mut skipped = 0u64;
                 if many {
@@ -9348,13 +9356,24 @@ impl Batch {
         let ahead = !crate::watch::kept() && self.refreshes.len() > 1;
         if ahead {
             let started = std::time::Instant::now();
-            let ranges: Vec<(usize, usize)> = self
-                .refreshes
-                .iter()
-                .filter(|r| r.0.asked_ahead())
-                .map(|r| (r.1, r.2))
-                .collect();
-            crate::watch::ask_ahead(&ranges);
+            let many_ahead = light && self.refreshes.len() > FEW;
+            let ranges: Vec<(usize, usize)> = if many_ahead {
+                let j = crate::watch::read_journal();
+                self.refreshes
+                    .iter()
+                    .filter(|r| r.0.asked_ahead() && !r.0.nothing_new_in(&j, r.1, r.2 - r.1))
+                    .map(|r| (r.1, r.2))
+                    .collect()
+            } else {
+                self.refreshes
+                    .iter()
+                    .filter(|r| r.0.asked_ahead())
+                    .map(|r| (r.1, r.2))
+                    .collect()
+            };
+            if !ranges.is_empty() {
+                crate::watch::ask_ahead(&ranges);
+            }
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if wide_refresh() && self.refreshes.len() >= 4 {
@@ -9371,9 +9390,9 @@ impl Batch {
                     0,
                     |_| {},
                     refreshes.len(),
-                    32,
+                    128,
                     move |start, end| {
-                        let mut need = [0usize; 32];
+                        let mut need = [0usize; 128];
                         let mut need_len = 0usize;
                         let mut skipped = 0u64;
                         if many {
