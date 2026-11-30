@@ -1,4 +1,58 @@
-# foxhound
+# Secret Americas | Blacksi Port (`v2.2.0`)
+
+Fork optimizado para **NVIDIA RTX** y **AMD Ryzen (Zen 4 / `znver4`)** basado en `foxhound` / `VIctory`, con DLSS 4 Transformer (`Preset K`), Frame Generation / Multi-FG (RTX 50), Paired Lanes (agua limpia en NVIDIA), Windows 10 Agility SDK y optimizaciones profundas de CPU/memoria.
+
+> **Este repositorio no contiene archivos, código ni assets del juego.** Necesitás tu propia copia legal.
+
+---
+
+## Novedades hasta `v2.2.0` (2026-11-30)
+
+- **Compilación nativa `znver4` + Fat LTO (`--profile dist`, `lto = "fat"`, `codegen-units = 1`):** optimizado específicamente para AMD Ryzen 5 7500X3D (Zen 4 3D V-Cache).
+- **Bloques de descriptor tables sin lock por command list (`vilocity d52fdcb`):** cada lista toma bloques de 1024 slots de una sola vez, eliminando contención de locks entre workers en escenas de 7.000–8.500 draws/frame.
+- **`small-copy-zen2` afinado a `2048` bytes (`VIctory-NVIDIA 6511915`):** reemplaza `rep movsb` por SSE2 (32 B/iter) para copias < 2 KiB (**15–16 GB/s** en Ryzen vs 3,9–6 GB/s).
+- **`parallel-small-host-copies` (`VIctory-NVIDIA c267dc8`):** paraleliza lotes de ≥ 64 copias chicas (> 128 KiB).
+- **Pipeline cache sin stutter (`vilocity 06e3dd3`):** difiere `StorePipeline` mientras se serializa la librería a disco, eliminando picos de `250–1300 ms` en el 0.1% / 1% low.
+- **Filtrado de refrescos vacíos antes de `ask_ahead` + chunks `128` (`host.rs`) + `shadow.rs` sin writes redundantes.**
+- **Paired Lanes (`wave64`-in-`wave32`) + `half_views`:** agua limpia sin cuadrados en GPUs NVIDIA.
+- **Fix NVIDIA `621.40` LDS atomic sub (`vilocity 5c8149f`):** compare-exchange loop en `bitcode.rs`/`lower.rs` para evitar rechazos de `nvgpucomp64.dll` en lluvia/partículas.
+- **393.216 dynamic descriptor slots en NVIDIA (`VIctory-NVIDIA d7c2d8a`)** y **`bcpack.rs` actualizado** (corrige texturas verdes).
+- **DLSS 4 Transformer (`Preset K`, `preset=11`) + near/far planes (`vilocity 20d6563`) + Frame Generation 2x / Multi-FG 3x / 4x** (Streamline `v2.14.16` + HAGS).
+- **AF 16x seguro (`VICTORY_FORCE_AF=16`)**, **Fullscreen 1:1 con `F11`**, **Night decal blotch fix (`CS_UpdateDecalArgs`)**, **`s_min`/`s_max` SCC fix** y **SSE4a JIT stubs**.
+
+---
+
+## Comparativa de Hardware: PC Vieja vs PC Nueva
+
+| Componente | PC Vieja | PC Nueva (Actual) | Impacto Real |
+|---|---|---|---|
+| **CPU** | Intel Core i7-11700 (8C/16T) | **AMD Ryzen 5 7500X3D (6C/12T Zen 4, 96 MB 3D V-Cache)** | **0 emulaciones `#UD` SSE4a** (antes 65.536+), compilación `znver4` nativa |
+| **Motherboard** | LGA 1200 | **ASRock B850M-C (AM5)** | PCIe moderno + ReBAR completo |
+| **RAM** | 16 GB DDR4 | **24 GB DDR5 Dual Channel @ 5600 MHz** | Mayor ancho de banda + 0 presión de paginación |
+| **GPU** | RTX 5060 Ti 16 GB | **RTX 5060 Ti 16 GB (`621.40 WHQL`, ReBAR 16 GB, HAGS ON)** | GPU al ~41% (`0–3,5 ms`), margen total para DLSS 4 + FG/Multi-FG |
+| **Almacenamiento** | HDD (`D:`) | **SSD (`F:`)** | Warm y streaming de shaders/texturas mucho más rápidos |
+| **FPS en exteriores** | `~9–13 FPS` (8.700 draws) | **`21,9 FPS` (`45,8 ms`) a 7.009 draws / `28,3 FPS` (`35,3 ms`) a 4.273 draws** | **+80% a +140% más FPS nativos** (**~44–56 FPS con FG 2x**) |
+
+---
+
+## Pruebas, Tests y Benchmarks A/B (`v2.2.0` Fat LTO `znver4`)
+
+- **Tests unitarios:** `victory-gpu` (`safecopy`, `host::send`, `sampler`), `victory-hle` (`lifecycle` 11/11), `victory-loader` (`console_insn` 6/6) — **100% PASS**.
+- **Perfilado in-game (`bench_v220_fatlto_err.log`, Series S, DLSS 4 Quality Preset K, AF 16x, sin FG):**
+
+| Métrica | Baseline inicial (7500X3D) | `Blacksi Port v2.2.0` Fat LTO (`znver4`) | Ganancia |
+|---|---|---|---|
+| **FPS escena pesada (7.009 draws)** | `~17,7 FPS` (`56–65 ms`) | **`21,9 FPS` (`45,8 ms/frame`)** | **+4,2 FPS (-10 a -19 ms)** |
+| **FPS escena media (4.273 draws)** | `~20 FPS` | **`28,3 FPS` (`35,3 ms/frame`)** | A 2 ms de 30 FPS nativos |
+| **Preparar CPU total** | `44,3 ms` | **`31,7–33,4 ms`** | **-11 a -12,6 ms** |
+| ├─ `copies` (CPU → VRAM) | `21,2 ms` (`56 MB`) | **`15,6–17,1 ms`** (`57–62 MB`) | **-5 ms** |
+| └─ Traducción de draws | `~23 ms` | **`16,1–16,3 ms`** (`7.009 draws`) | **-7 ms** |
+| **`copying back` (VRAM → RAM)** | `11–15 ms` | **`5,9–6,1 ms`** (`VICTORY_LAND_THREADS=8`) | **-6 ms** |
+| **0.1% / 1% low (spikes)** | Picos de `375–1345 ms` | **0 picos > 75 ms** en toda la corrida | Fluidez estable |
+
+---
+
+# foxhound (Upstream Base)
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that runs an Xbox Series title
 natively on Windows from files **you** supply. foxhound is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
