@@ -1019,6 +1019,19 @@ pub(crate) fn host() -> Option<&'static Host> {
 }
 
 fn create() -> windows::core::Result<Host> {
+    // Blacksi: the Agility SDK runtime (`VICTORY_D3D12_AGILITY`), which Windows 10 needs for shader model 6.6.
+    let agility = match victory_shader::emit::agility::Factory::load() {
+        Ok(Some(f)) => {
+            f.apply_global();
+            tracing::info!(version = f.version, dir = %f.dir.display(), "Agility SDK ready");
+            Some(f)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!(error = %e, "Agility SDK not loaded; falling back to system d3d12.dll");
+            None
+        }
+    };
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
@@ -1079,7 +1092,11 @@ fn create() -> windows::core::Result<Host> {
             // The card with the most memory of its own (or the one
             // VICTORY_ADAPTER names), not Windows' first adapter, which is
             // often an integrated GPU.
-            if let Some((adapter, name, own)) = victory_shader::emit::host::hardware_adapter()
+            if let Some(f) = &agility {
+                let adapter = victory_shader::emit::host::hardware_adapter()
+                    .and_then(|(a, _, _)| a.cast::<windows::Win32::Graphics::Dxgi::IDXGIAdapter>().ok());
+                device = Some(f.create_device(adapter.as_ref())?);
+            } else if let Some((adapter, name, own)) = victory_shader::emit::host::hardware_adapter()
                 && D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_ok()
             {
                 tracing::info!(adapter = %name, own_memory_mb = own >> 20, "host device on the card with the most memory of its own (VICTORY_ADAPTER names another)");
@@ -11445,7 +11462,7 @@ fn root_with_direct_heaps(device: &ID3D12Device) -> bool {
     // full before it is released.
     unsafe {
         let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
-        if D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).is_err() {
+        if victory_shader::emit::agility::serialize_versioned_root_signature(device, &desc, &mut blob, None).is_err() {
             return false;
         }
         let Some(blob) = blob else { return false };
