@@ -62,74 +62,192 @@ fn err(e: windows::core::Error) -> String {
     e.message().to_string()
 }
 
-/// The graphics card runs use: the first hardware adapter whose name holds
-/// `VICTORY_ADAPTER` (any case), else the hardware adapter with the most
-/// memory of its own. Windows' first adapter is often an integrated GPU (a
-/// monitor on the board's outputs, a laptop), and a device made with no
-/// adapter named runs there. The warm-up, the game's device and DLSS take the
-/// same card, so the driver's saved pipelines are the card's that plays.
-/// None: no hardware adapter (the default device is made then).
-pub fn hardware_adapter() -> Option<(IDXGIAdapter1, String, u64)> {
-    // SAFETY: plain DXGI queries.
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let mut all = Vec::new();
-        for i in 0.. {
-            let Ok(adapter) = factory.EnumAdapters1(i) else { break };
-            let Ok(desc) = adapter.GetDesc1() else { continue };
-            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
-                continue;
-            }
-            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-            all.push((adapter, String::from_utf16_lossy(&desc.Description[..len]), desc.DedicatedVideoMemory as u64));
-        }
-        pick_adapter(all, std::env::var("VICTORY_ADAPTER").ok().as_deref())
+// (Vilocity: the pick of the graphics card is TaynanGT/Vice-Tay's, from the
+// kaultakaulta75-dev/Vice-Tay-7800X3D tree, GPL-3.0-or-later, as this.)
+fn software(desc: &DXGI_ADAPTER_DESC1) -> bool {
+    desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+        || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c)
+}
+
+fn adapter_matches(requested: &str, index: u32, name: &str) -> bool {
+    if let Ok(wanted) = requested.parse::<u32>() {
+        wanted == index
+    } else {
+        !requested.is_empty() && name.to_lowercase().contains(&requested.to_lowercase())
     }
 }
 
-/// The adapter `hardware_adapter` takes from (adapter, name, own memory).
-fn pick_adapter<A>(all: Vec<(A, String, u64)>, named: Option<&str>) -> Option<(A, String, u64)> {
-    let named = named.map(str::trim).filter(|n| !n.is_empty()).map(str::to_lowercase);
-    let mut best: Option<(A, String, u64)> = None;
-    for a in all {
-        if let Some(n) = &named
-            && a.1.to_lowercase().contains(n.as_str())
-        {
-            return Some(a);
-        }
-        if best.as_ref().is_none_or(|b| a.2 > b.2) {
-            best = Some(a);
+pub fn shader_model(device: &ID3D12Device) -> windows::core::Result<D3D_SHADER_MODEL> {
+    let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
+        HighestShaderModel: D3D_SHADER_MODEL_6_6,
+    };
+    // SAFETY: a feature structure of the requested type and size.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_SHADER_MODEL,
+            (&raw mut sm).cast(),
+            size_of_val(&sm) as u32,
+        )?;
+    }
+    Ok(sm.HighestShaderModel)
+}
+
+/// (Vilocity) Microsoft's D3D12 Agility SDK runtime (`D3D12Core.dll` of this version) in a
+/// `D3D12` folder beside the executable. Windows 10's own runtime stops at shader model 6.5
+/// whatever the card, and the game's shaders need 6.6 (issue 3, and an RTX 5070 on Windows
+/// 10); Windows 10 22H2 from build 19045.3393 (KB5029331) and Windows 11 load this one
+/// through `ID3D12SDKConfiguration1::CreateDeviceFactory`, with no exports of ours and no
+/// developer mode. It is used only where the system's device lacks shader model 6.6, so
+/// Windows 11 runs on its own runtime as before (`VICTORY_AGILITY=1`: always, to test it;
+/// `=0`: never).
+pub const AGILITY_VERSION: u32 = 620;
+const AGILITY_PATH: &[u8] = b".\\D3D12\\\0";
+static AGILITY_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the device came from the Agility SDK's runtime ([`AGILITY_VERSION`]).
+pub fn agility_used() -> bool {
+    AGILITY_USED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// (Vilocity) Serializes `desc` with the runtime `device` came from. On Windows 10 the
+/// system's `D3D12SerializeVersionedRootSignature` refuses the flags of shader model 6.6
+/// (heaps indexed directly: "Unsupported bit-flag set (root signature flags c01)") also for
+/// a device of the Agility SDK runtime, whose own serializer takes them (an RTX 5070 on
+/// Windows 10, 2026-11-27: every root signature refused, then the game's crash).
+pub fn serialize_root_signature(
+    device: &ID3D12Device,
+    desc: &D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
+    error: &mut Option<ID3DBlob>,
+) -> windows::core::Result<ID3DBlob> {
+    let mut blob = None;
+    // SAFETY: a live description and out pointers for the call.
+    unsafe {
+        match device.cast::<ID3D12DeviceConfiguration>().ok().filter(|_| agility_used()) {
+            Some(config) => config.SerializeVersionedRootSignature(desc, &mut blob, Some(error))?,
+            None => D3D12SerializeVersionedRootSignature(desc, &mut blob, Some(error))?,
         }
     }
-    best
+    blob.ok_or_else(windows::core::Error::empty)
+}
+
+fn agility_factory() -> Option<&'static ID3D12DeviceFactory> {
+    static FACTORY: std::sync::OnceLock<Option<ID3D12DeviceFactory>> = std::sync::OnceLock::new();
+    FACTORY
+        .get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            if !exe.parent()?.join("D3D12").join("D3D12Core.dll").is_file() {
+                return None;
+            }
+            // SAFETY: plain runtime queries; the path is a NUL-terminated string that lives forever.
+            unsafe {
+                let mut config: Option<ID3D12SDKConfiguration1> = None;
+                D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut config).ok()?;
+                config?.CreateDeviceFactory(AGILITY_VERSION, PCSTR(AGILITY_PATH.as_ptr())).ok()
+            }
+        })
+        .as_ref()
+}
+
+/// `device`, or one of the same card from the Agility SDK's runtime when `device` lacks shader
+/// model 6.6 (or `VICTORY_AGILITY=1`) and that runtime is there and has it.
+fn agility_instead(device: ID3D12Device, adapter: Option<&IDXGIAdapter1>) -> ID3D12Device {
+    let asked = std::env::var("VICTORY_AGILITY").ok();
+    let wanted = match asked.as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => shader_model(&device).map_or(true, |sm| sm.0 < D3D_SHADER_MODEL_6_6.0),
+    };
+    let Some(factory) = wanted.then(agility_factory).flatten() else {
+        return device;
+    };
+    let mut other: Option<ID3D12Device> = None;
+    // SAFETY: plain device creation on the same adapter (or the default one).
+    let made = unsafe {
+        match adapter {
+            Some(adapter) => factory.CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut other),
+            None => factory.CreateDevice(None::<&windows::core::IUnknown>, D3D_FEATURE_LEVEL_12_0, &mut other),
+        }
+    };
+    match other {
+        Some(other) if made.is_ok() && shader_model(&other).is_ok_and(|sm| sm.0 >= D3D_SHADER_MODEL_6_6.0) => {
+            AGILITY_USED.store(true, std::sync::atomic::Ordering::Relaxed);
+            other
+        }
+        _ => device,
+    }
+}
+
+/// The device of the run and of the pipelines made ahead: the same card for both.
+/// An index or a part of a name in `VICTORY_D3D12_ADAPTER` comes first. Otherwise
+/// the first card Windows counts as high performance that has shader model 6.6 (on a
+/// laptop with two, the default device is often the one built into the processor:
+/// a few frames a second), then Windows' default if none is listed.
+pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
+    let requested = std::env::var("VICTORY_D3D12_ADAPTER").unwrap_or_default();
+    let requested = requested.trim();
+    // SAFETY: plain adapter queries and device creation.
+    unsafe {
+        let create = |adapter: Option<&IDXGIAdapter1>| -> windows::core::Result<ID3D12Device> {
+            let mut device = None;
+            match adapter {
+                Some(adapter) => D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+                None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+            }
+            let device = device.ok_or_else(windows::core::Error::empty)?;
+            Ok(agility_instead(device, adapter))
+        };
+        if !requested.is_empty() {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            for index in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(index) else {
+                    break;
+                };
+                let desc = adapter.GetDesc1()?;
+                let name = String::from_utf16_lossy(&desc.Description);
+                if !software(&desc) && adapter_matches(requested, index, name.trim_end_matches('\0'))
+                {
+                    return create(Some(&adapter));
+                }
+            }
+            return Err(windows::core::Error::new(
+                DXGI_ERROR_NOT_FOUND,
+                format!("VICTORY_D3D12_ADAPTER={requested} matched no hardware adapter"),
+            ));
+        }
+        if let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) {
+            for index in 0.. {
+                let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                    index,
+                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                ) else {
+                    break;
+                };
+                if adapter.GetDesc1().is_ok_and(|desc| !software(&desc))
+                    && let Ok(device) = create(Some(&adapter))
+                    && shader_model(&device).is_ok_and(|sm| sm.0 >= D3D_SHADER_MODEL_6_6.0)
+                {
+                    return Ok(device);
+                }
+            }
+        }
+        create(None)
+    }
 }
 
 #[cfg(test)]
-mod adapter_tests {
-    use super::pick_adapter;
-
-    fn cards() -> Vec<((), String, u64)> {
-        vec![
-            ((), "Intel(R) Graphics".to_owned(), 128 << 20),
-            ((), "NVIDIA GeForce RTX 4070 Ti".to_owned(), 12 << 30),
-            ((), "AMD Radeon(TM) Graphics".to_owned(), 512 << 20),
-        ]
-    }
-
-    #[test]
-    fn the_card_with_the_most_own_memory_unless_one_is_named() {
-        assert_eq!(pick_adapter(cards(), None).unwrap().1, "NVIDIA GeForce RTX 4070 Ti");
-        assert_eq!(pick_adapter(cards(), Some("  ")).unwrap().1, "NVIDIA GeForce RTX 4070 Ti");
-        assert_eq!(pick_adapter(cards(), Some("intel")).unwrap().1, "Intel(R) Graphics");
-        // A name no card has: the rule as without one.
-        assert_eq!(pick_adapter(cards(), Some("arc b580")).unwrap().1, "NVIDIA GeForce RTX 4070 Ti");
-        assert!(pick_adapter(Vec::<((), String, u64)>::new(), None).is_none());
-    }
+#[test]
+fn an_explicit_adapter_matches_an_index_or_name() {
+    let nvidia = "NVIDIA GeForce RTX 3050 Laptop GPU";
+    let integrated = "Intel(R) UHD Graphics";
+    assert!(adapter_matches("1", 1, nvidia));
+    assert!(!adapter_matches("1", 0, integrated));
+    assert!(adapter_matches("geforce rtx 3050", 1, nvidia));
+    assert!(!adapter_matches("nvidia", 0, integrated));
+    assert!(!adapter_matches("", 0, integrated));
 }
 
 impl Host {
-    /// The card `hardware_adapter` takes (else the default adapter), or WARP
-    /// with `warp` (or `VICTORY_WARP=1`).
+    /// The default adapter, or WARP with `warp` (or `VICTORY_WARP=1`).
     pub fn new(warp: bool) -> Result<Self, String> {
         let warp = warp || std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
@@ -151,12 +269,7 @@ impl Host {
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
-                if let Some((adapter, ..)) = hardware_adapter() {
-                    let _ = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device);
-                }
-                if device.is_none() {
-                    D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-                }
+                device = Some(create_preferred_device().map_err(err)?);
                 // A machine without a graphics card gives the software
                 // adapter as its default device (a hosted test runner,
                 // whose first adapter is a display stub that cannot make a
@@ -305,11 +418,8 @@ impl Host {
         };
         // SAFETY: the description points at live arrays.
         unsafe {
-            let mut blob = None;
             let mut error = None;
-            D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error))
-                .map_err(err)?;
-            let blob: ID3DBlob = blob.ok_or("no root signature blob")?;
+            let blob = serialize_root_signature(&self.device, &desc, &mut error).map_err(err)?;
             let bytes = std::slice::from_raw_parts(
                 blob.GetBufferPointer().cast::<u8>(),
                 blob.GetBufferSize(),
@@ -683,6 +793,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
     }
 }
 
@@ -1062,13 +1173,12 @@ fn transition(
 
 /// A view in the heap for [`Host::dispatch`].
 #[cfg(test)]
+#[derive(Clone, Copy)]
 pub enum View<'a> {
     /// An RGBA32F texture SRV (width, height, texels).
     Texture(u32, u32, &'a [[f32; 4]]),
     /// An RGBA32F cube SRV (face size, mip count, texels in D3D subresource order).
     Cube(u32, u16, &'a [[f32; 4]]),
-    /// An RGBA32F 3D texture SRV (width, height, depth, texels x fastest).
-    Texture3D(u32, u32, u32, &'a [[f32; 4]]),
     /// A raw buffer UAV of this many dwords, zeroed.
     RawUav(u32),
     /// An RGBA32F texture UAV (width, height), zeroed.
@@ -1083,6 +1193,9 @@ pub enum View<'a> {
         format: DXGI_FORMAT,
         elem_bytes: u32,
     },
+    /// The same buffer viewed as R16G16B16A16_UINT: what a translated
+    /// program that moves halves is shown ([`super::HostShader::half_views`]).
+    HalfUintUav(u32),
     /// A constant buffer of these dwords.
     Cbv(&'a [u32]),
     /// A buffer SRV over these dwords.
@@ -1248,48 +1361,6 @@ impl Host {
                 let mut at = views.GetCPUDescriptorHandleForHeapStart();
                 at.ptr += i * view_size;
                 match *v {
-                    View::Texture3D(w, h, depth, texels) => {
-                        let desc = D3D12_RESOURCE_DESC {
-                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-                            DepthOrArraySize: depth as u16,
-                            ..texture(w, h, D3D12_RESOURCE_FLAG_NONE)
-                        };
-                        let tex = make(
-                            D3D12_HEAP_TYPE_DEFAULT,
-                            &desc,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                        )?;
-                        let pitch = (w as usize * 16).next_multiple_of(256);
-                        let upload = make(
-                            D3D12_HEAP_TYPE_UPLOAD,
-                            &buffer(
-                                (pitch * (h * depth) as usize) as u64,
-                                D3D12_RESOURCE_FLAG_NONE,
-                            ),
-                            D3D12_RESOURCE_STATE_GENERIC_READ,
-                        )?;
-                        let mut p = std::ptr::null_mut();
-                        upload.Map(0, None, Some(&mut p)).map_err(err)?;
-                        for (row, line) in texels.chunks(w as usize).enumerate() {
-                            std::ptr::copy_nonoverlapping(
-                                line.as_ptr().cast::<u8>(),
-                                p.cast::<u8>().add(row * pitch),
-                                line.len() * 16,
-                            );
-                        }
-                        upload.Unmap(0, None);
-                        let mut from = footprint(&upload, w, h);
-                        from.Anonymous.PlacedFootprint.Footprint.Depth = depth;
-                        list.CopyTextureRegion(&subresource(&tex), 0, 0, 0, &from, None);
-                        keep.push(upload);
-                        list.ResourceBarrier(&[transition(
-                            &tex,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        )]);
-                        dev.CreateShaderResourceView(&tex, None, at);
-                        keep.push(tex);
-                    }
                     View::Texture(..) | View::Cube(..) => {
                         let (w, h, mut texels, faces, mips) = match *v {
                             View::Texture(w, h, t) => (w, h, t, 1, 1),
@@ -1361,12 +1432,18 @@ impl Host {
                         );
                         keep.push(tex);
                     }
-                    View::RawUav(_) | View::HalfUav(_) => {
+                    View::RawUav(_) | View::HalfUav(_) | View::HalfUintUav(_) => {
                         // (dwords, format, elements, flags)
                         let (n, format, elements, flags) = match *v {
                             View::HalfUav(e) => (
                                 2 * e,
                                 DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                e,
+                                D3D12_BUFFER_UAV_FLAG_NONE,
+                            ),
+                            View::HalfUintUav(e) => (
+                                2 * e,
+                                DXGI_FORMAT_R16G16B16A16_UINT,
                                 e,
                                 D3D12_BUFFER_UAV_FLAG_NONE,
                             ),
@@ -1627,4 +1704,39 @@ impl Host {
             Ok(out)
         }
     }
+}
+
+pub fn hardware_adapter() -> Option<(windows::Win32::Graphics::Dxgi::IDXGIAdapter1, String, u64)> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+    // SAFETY: plain DXGI queries.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut all = Vec::new();
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+            let Ok(desc) = adapter.GetDesc1() else { continue };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            all.push((adapter, String::from_utf16_lossy(&desc.Description[..len]), desc.DedicatedVideoMemory as u64));
+        }
+        pick_adapter(all, std::env::var("VICTORY_ADAPTER").ok().as_deref())
+    }
+}
+
+fn pick_adapter<A>(all: Vec<(A, String, u64)>, named: Option<&str>) -> Option<(A, String, u64)> {
+    let named = named.map(str::trim).filter(|n| !n.is_empty()).map(str::to_lowercase);
+    let mut best: Option<(A, String, u64)> = None;
+    for a in all {
+        if let Some(n) = &named
+            && a.1.to_lowercase().contains(n.as_str())
+        {
+            return Some(a);
+        }
+        if best.as_ref().is_none_or(|b| a.2 > b.2) {
+            best = Some(a);
+        }
+    }
+    best
 }

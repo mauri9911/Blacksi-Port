@@ -142,6 +142,7 @@ fn lowered_counted(
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        half_views: lowered.half_views,
     })
 }
 
@@ -272,6 +273,7 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
     let lowered = lowered.expect("lower");
     assert_eq!(lowered.wave_size, Some(64));
     let shader = HostShader {
+        half_views: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -737,7 +739,88 @@ fn the_lanes_past_a_count_of_threads_do_not_run() {
     }
 }
 
+/// (Vilocity: regiumlepidi's test, by way of trustno1-coder/VIctory-NVIDIA d12eb1b; GPL-3.0-or-later,
+/// as this.)
+/// A console wave32 program with console lanes (`v_mbcnt`) in a 32 x 2 group: thread (x, y)
+/// stores 1 at dword 32y + x. Every dword must be written once: the host's relabelled thread
+/// ids are a bijection of the group. A 32-lane host need not give a host wave a 32-aligned run
+/// of flat ids (2-D groups are filled from 16 x 2 tiles on NVIDIA and RDNA), so the first flat
+/// id of a wave rounded down gave two waves the same ids (fxceless issue #1243); the waves now
+/// take their threads from a group counter. With `VICTORY_THREAD_TICKET=0` (the old rounding)
+/// the count of dwords written is printed, not checked: it depends on the card.
+#[test]
+fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
+    let words = [
+        0xD765_0003, // v_mbcnt_lo_u32_b32 v3, exec_lo, 0
+        0x0001_007E,
+        0x3408_0285, // v_lshlrev_b32 v4, 5, v1
+        0x4A08_0104, // v_add_nc_u32 v4, v4, v0
+        0x3408_0882, // v_lshlrev_b32 v4, 2, v4
+        0x7E0A_0281, // v_mov_b32 v5, 1
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 5 << 8 | 4, // buffer_store_dword v5, v4, s[8:11], 0 offen
+    ];
+    let mut native = native_of(&words, false, 64);
+    native.io = StageIo::Cs(ComputeIo {
+        rsrc2: 5 << 1 | 1 << 11, // 5 user SGPRs, thread ids x and y in v0, v1
+        threads: [32, 2, 1],
+    });
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let lower_with = |ticket: bool| {
+        // SAFETY: tests that read this switch hold ONE_AT_A_TIME
+        unsafe { std::env::set_var("VICTORY_THREAD_TICKET", if ticket { "1" } else { "0" }) };
+        let shader = lowered_on(&native, &p, &HashSet::new(), 32);
+        unsafe { std::env::remove_var("VICTORY_THREAD_TICKET") };
+        shader.expect("lower")
+    };
+    let shader = lower_with(true);
+    let old = lower_with(false);
+    assert_ne!(shader.dxil, old.dxil, "the counter is used for a group of two host waves");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return;
+    };
+    let run = |shader: &HostShader| -> Option<Vec<u32>> {
+        let (root, pso) = match host.compute_pipeline(shader) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("the hardware device does not take this program: {e}; not run");
+                return None;
+            }
+        };
+        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(64)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+        Some(out[0][..64].to_vec())
+    };
+    let Some(got) = run(&shader) else { return };
+    let missing: Vec<usize> = (0..64).filter(|&i| got[i] != 1).collect();
+    assert!(missing.is_empty(), "dwords not written once: {missing:?}");
+    if let Some(before) = run(&old) {
+        let written = before.iter().filter(|&&d| d == 1).count();
+        eprintln!("the old rounding on this device: {written} of 64 dwords written");
+    }
+    eprintln!("ran on the hardware device: 64 of 64 console threads, each once");
+}
+
 /// The wave size a lowering of `native` at a host of 32-lane waves asks for, and the shader.
+/// (Vilocity: the two tests after it are trustno1-coder/VIctory-NVIDIA d12eb1b's, for
+/// foxhound's pair meetings and LDS order; GPL-3.0-or-later, as this.)
 fn lowered_with_wave(
     native: &NativeProgram,
     p: &ir::Program,
@@ -770,15 +853,25 @@ fn lowered_with_wave(
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        half_views: lowered.half_views,
     };
     (lowered.wave_size, shader)
 }
 
-/// Lane t goes round a per-lane loop (t >> 4) + 1 times: it writes its sum
-/// to LDS and adds that of lane t ^ 63 (in the other host wave of its
-/// console wave) with no barrier between. Then it adds lane 63's sum.
-fn lds_loop(threads: u32, then: &[u32]) -> NativeProgram {
-    let mut words = vec![
+/// Two console waves in a group of 128 threads, each run as two host waves of 32. Lane t goes
+/// round a per-lane loop (t >> 4) + 1 times: it writes its sum to LDS and adds that of lane
+/// t ^ 63 (in the other host wave of its console wave) with no barrier between, as one console
+/// wave may; after the loop every lane adds lane 63's sum (`v_readlane_b32`). The loop's back
+/// edge is taken as the console takes it, by each console wave as a whole, and the two console
+/// waves go round 4 and 8 times: their host waves meet per console wave
+/// ([`lower::with_pair_meetings`]). A group barrier in the loop would wait for the threads of
+/// the console wave that left it (`CS_DefragHeap_ComputeRelocations`, groups of 128, whose
+/// console waves walk a heap each its own way).
+/// (Vilocity) The meetings spin (bounded), the kind of form that hung this PC's card once:
+/// the program goes to the card only with `VICTORY_TEST_SPIN_ON_CARD=1`.
+#[test]
+fn console_waves_of_one_group_meet_on_their_own_in_loops_of_their_own() {
+    let words = [
         0x3402_0082, // v_lshlrev_b32 v1, 2, v0: this lane's LDS dword
         0x3A06_00BF, // v_xor_b32 v3, 63, v0
         0x3406_0682, // v_lshlrev_b32 v3, 2, v3: the partner lane's (other half, same wave)
@@ -881,6 +974,10 @@ fn console_waves_of_one_group_meet_on_their_own_in_loops_of_their_own() {
         let mut copy = shader.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");
     }
+    if std::env::var_os("VICTORY_TEST_SPIN_ON_CARD").is_none_or(|v| v != "1") {
+        eprintln!("the console waves' meetings spin: not run on the card (VICTORY_TEST_SPIN_ON_CARD=1 runs it)");
+        return;
+    }
     // the console: each wave's lanes in step, writes before reads
     let console = |s0: u32| {
         let mut out = [0u32; 128];
@@ -980,75 +1077,77 @@ fn lds_accesses_after_the_last_plain_write_need_no_meeting() {
     assert!(unordered[0].1 > 0x10, "the read after the barrier");
 }
 
-/// A lane mask kept in two lanes of a VGPR and read back (the water's tiled transmission
-/// keeps its saved EXEC so, with `v_writelane` and `v_readlane`): on a host of 32-lane
-/// waves the high dword lies in lane 1, in the first host wave, and the second host wave's
-/// lanes take their bits from it. Each lane of the mask stores 1.
+/// (Vilocity) `VICTORY_WATER_LIGHT` gates the port. A console wave64 program of one wave (64
+/// threads) on a host of 32-lane waves whose LDS write and read stand in one lane-branch region
+/// (a per-lane loop of two blocks), as in the water's tiled light, in a container with the
+/// digest of one of the programs upstream widens: refused with the switch off, as before; the
+/// wave-wide form with it on, the same the archived kernels get with it on. Those translate
+/// either way; on, their LDS accesses are also kept inside the program's own (`lds_bounds`),
+/// so the two forms differ. A program not named stays refused either way. (That every other
+/// program translates as before with the switch off was checked by hashes of the translations
+/// before and after the port: 168, then 238 with the LDS bounds.)
 #[test]
-fn a_lane_mask_kept_in_vgpr_lanes_comes_back_whole_in_both_halves() {
+fn the_water_light_switch_alone_gives_the_named_programs_the_wide_form() {
+    const NO_WAVE32: &str = "no wave32 lowering for this wave64 program";
     let words = [
         0x3402_0082, // v_lshlrev_b32 v1, 2, v0
-        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0: the lanes below s0
-        0xBE86_046A, // s_mov_b64 s[6:7], vcc
-        0xD761_000A,
-        0x0001_0006, // v_writelane_b32 v10, s6, 0
-        0xD761_000A,
-        0x0001_0207, // v_writelane_b32 v10, s7, 1
-        0xBE86_0480, // s_mov_b64 s[6:7], 0
-        0xD760_0006,
-        0x0001_010A, // v_readlane_b32 s6, v10, 0
-        0xD760_0007,
-        0x0001_030A, // v_readlane_b32 s7, v10, 1
-        0xBE8C_2406, // s_and_saveexec_b64 s[12:13], s[6:7]
-        0x7E04_0281, // v_mov_b32 v2, 1
+        0x3A06_00BF, // v_xor_b32 v3, 63, v0
+        0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+        0x4A04_0000, // v_add_nc_u32 v2, s0, v0
+        0x2C0E_0084, // v_lshrrev_b32 v7, 4, v0
+        0x4A0E_0E81, // v_add_nc_u32 v7, 1, v7
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0xBE8E_047E, // s_mov_b64 s[14:15], exec
+        0xD834_0000,
+        0x0000_0201, // loop: ds_write_b32 v1, v2
+        0xD8D8_0000,
+        0x0400_0003, // ds_read_b32 v4, v3
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x4A04_0902, // v_add_nc_u32 v2, v2, v4
+        0xBF06_8001, // s_cmp_eq_u32 s1, 0
+        0xBF85_0001, // s_cbranch_scc1 over the next (a second block in the loop)
+        0x4A04_0481, // v_add_nc_u32 v2, 1, v2
+        0x4A0A_0A81, // v_add_nc_u32 v5, 1, v5
+        0x7DA8_0B07, // v_cmpx_gt_u32 exec, v7, v5
+        0xBF89_FFF4, // s_cbranch_execnz loop
+        0xBEFE_040E, // s_mov_b64 exec, s[14:15]
         0xE070_1000,
         0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
-        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
     ];
-    let native = native(&words);
-    let p = crate::spill::build(&native).expect("spill::build");
-    let st = structure::structure(&p).expect("structure");
-    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
-    let io = io::raise(&p, &native).expect("io::raise");
-    let bytes = crate::dxbc::build(&[]);
-    let c = crate::Container::parse(&bytes).expect("empty container");
-    let was = lower::TEST_HOST_WAVE.replace(Some(32));
-    let shader = super::emit(&c, &native, &p, &st, &io, &res);
-    lower::TEST_HOST_WAVE.set(was);
-    let shader = shader.expect("emit");
-    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 hardware device; not run");
-        return;
-    };
-    let (root, pso) = match host.compute_pipeline(&shader) {
-        Ok(x) => x,
-        Err(e) => {
-            eprintln!("the hardware device does not take this program: {e}; not run");
-            return;
-        }
-    };
-    for s0 in [0u32, 10, 32, 40, 64] {
-        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
-        for u in &shader.user_data {
-            if let (RootType::Constants, 0, 0) = (u.root, u.slot, u.dword) {
-                ud[u.index as usize] = s0;
-            }
-        }
-        let out = host
-            .dispatch(
-                &root,
-                &pso,
-                &Dispatch {
-                    roots: vec![(0, Root::Constants(ud))],
-                    views: &[View::RawUav(64)],
-                    samplers: &[],
-                    groups: [1, 1, 1],
-                },
-            )
-            .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
-        let want: Vec<u32> = (0..64).map(|t| u32::from(t < s0)).collect();
-        assert_eq!(&out[0][..64], &want[..], "s0 = {s0}");
+    let mut native = native_of(&words, true, 64);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15;
     }
-    eprintln!("ran on the hardware device: the kept mask, both halves");
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let translate = |digest: [u8; 16], on: bool| {
+        let mut bytes = crate::dxbc::build(&[]);
+        bytes[4..20].copy_from_slice(&digest);
+        let c = crate::dxbc::Container::parse(&bytes).expect("container");
+        super::WATER_LIGHT_FOR_TESTS.with(|w| w.set(Some(on)));
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let r = super::emit(&c, &native, &p, &st, &io, &res).map(|s| s.dxil);
+        lower::TEST_HOST_WAVE.set(was);
+        super::WATER_LIGHT_FOR_TESTS.with(|w| w.set(None));
+        r
+    };
+    let refused = |r: &Result<Vec<u8>, ShaderError>| {
+        matches!(r, Err(ShaderError::Unsupported { what, .. }) if *what == NO_WAVE32)
+    };
+    let named = [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90];
+    let archived = [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1];
+    let off = translate(named, false);
+    assert!(refused(&off), "{:?}", off.err());
+    assert!(refused(&translate([0; 16], false)));
+    let wide = translate(archived, true).expect("the archived kernel's wide form, switch on");
+    assert_eq!(translate(named, true).expect("the wide form with the switch on"), wide);
+    let before = translate(archived, false).expect("the archived kernel's wide form, switch off");
+    assert_ne!(before, wide, "the LDS bounds only with the switch on");
+    assert_eq!(translate([0; 16], true).expect("any wave64 CS with the switch on"), wide);
 }
+
+/// The paired-lanes form (translation only).
+#[path = "wave64_paired_tests.rs"]
+mod paired;

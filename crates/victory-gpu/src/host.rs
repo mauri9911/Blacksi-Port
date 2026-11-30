@@ -10460,9 +10460,13 @@ impl Meter {
             buffer.truncate(n.max(0) as usize);
             self.caption = Some(buffer);
         }
-        let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        let _ = &self.caption;
+        let text = format!("Secret Americas | Blacksi Port v2.2.0 | {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        if let Ok(path) = std::env::var("VICTORY_TELEMETRY_FILE") {
+            let json = format!("{{\"fps\":{fps:.2},\"ms\":{ms:.2},\"draws\":{draws:.0}}}");
+            let _ = std::fs::write(path, json);
+        }
+        let mut text: Vec<u16> = text.encode_utf16().collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and

@@ -26,8 +26,25 @@ struct Fields {
     border: [f32; 4],
 }
 
+/// `VICTORY_FORCE_AF=<2..=16>`: raises existing anisotropic samplers on the host
+/// (e.g. from `4x` on Series S up to `16x`) for crisper roads and ground textures
+/// without promoting plain trilinear (volumetric/probe) or comparison samplers.
+fn force_af() -> u32 {
+    static AF: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *AF.get_or_init(|| {
+        std::env::var("VICTORY_FORCE_AF")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(0, |n| n.min(16))
+    })
+}
+
 impl Fields {
     fn host(&self) -> D3D12_SAMPLER_DESC {
+        self.host_with_af(force_af())
+    }
+
+    fn host_with_af(&self, af: u32) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
         let aniso = self.mag >= 2 || self.min >= 2;
         // The console compares when the instruction says so, with the
@@ -66,7 +83,11 @@ impl Fields {
                     .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
             },
             MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
+                if af > 1 && self.mode == 0 && !compares {
+                    self.anisotropy.max(af).clamp(1, 16)
+                } else {
+                    self.anisotropy.clamp(1, 16)
+                }
             } else {
                 1
             },
@@ -225,5 +246,36 @@ mod tests {
             ]
         );
         assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+    }
+
+    #[test]
+    fn force_af_raises_anisotropic_samplers_without_touching_trilinear_or_comparison() {
+        let base = Fields {
+            mag: 1,
+            min: 1,
+            mip: 2,
+            mode: 0,
+            address: [1, 1, 1], // WRAP
+            anisotropy: 1,
+            compare: 0,
+            min_lod: 0.0,
+            max_lod: 13.0,
+            bias: 0.0,
+            border: [0.0; 4],
+        };
+        // Plain trilinear sampler stays trilinear (not promoted).
+        let trilinear = base.host_with_af(16);
+        assert_ne!(trilinear.Filter.0, 0x55);
+        assert_eq!(trilinear.MaxAnisotropy, 1);
+
+        // Comparison sampler keeps its comparison filter and AF=1.
+        let cmp = Fields { mag: 3, min: 3, anisotropy: 4, compare: 4, ..base }.host_with_af(16);
+        assert_eq!(cmp.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+        assert_eq!(cmp.MaxAnisotropy, 4, "comparison samplers keep the title's AF");
+
+        // Existing anisotropic sampler is raised from 4x to 16x.
+        let low_aniso = Fields { mag: 3, min: 3, anisotropy: 4, ..base }.host_with_af(16);
+        assert_eq!(low_aniso.Filter.0, 0x55);
+        assert_eq!(low_aniso.MaxAnisotropy, 16);
     }
 }
