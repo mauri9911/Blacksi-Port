@@ -205,6 +205,7 @@ pre.env{max-height:330px;overflow:auto;font:12px Consolas,monospace;color:#c9c9d
           <div class="row"><div><label>Ventanas ReBAR (MB)</label><p>VICTORY_WINDOWS_BAR_MB</p></div><input type="text" class="small" data-k="BarMb"></div>
           <div class="row"><div><label>Nivel de log</label></div><div class="seg" data-k="LogLevel" data-o="warn:Normal,info:Detallado,debug:Debug"></div></div>
           <div class="row"><div><label>Teclado y mouse</label><p>bindings.ini junto al runtime.</p></div><label class="sw"><input type="checkbox" data-k="Mnk"><span></span></label></div>
+          <div class="row"><div><label>Saltear intro</label><p>Saltea los logos y videos del inicio (no los fondos del menú).</p></div><label class="sw"><input type="checkbox" data-k="SkipIntro"><span></span></label></div>
           <div class="row"><div><label>Enter automático</label><p>Pasa los menús hasta la ciudad.</p></div><label class="sw"><input type="checkbox" data-k="AutoEnter"><span></span></label></div>
         </div>
         <div class="card">
@@ -238,6 +239,7 @@ pre.env{max-height:330px;overflow:auto;font:12px Consolas,monospace;color:#c9c9d
         <div class="row"><div><label>Juego</label><p>game_scarlett_master.exe de tu dump.</p></div><div class="path"><input type="text" data-k="GameExe"><button class="btn" data-pick="GameExe">Elegir</button></div></div>
         <div class="row"><div><label>Runtime</label><p>victory.exe de Blacksi Port.</p></div><div class="path"><input type="text" data-k="Runtime"><button class="btn" data-pick="Runtime">Elegir</button></div></div>
         <div class="row"><div><label>Datos</label><p>Caché de shaders, logs y telemetría.</p></div><div class="path"><input type="text" data-k="DataRoot"><button class="btn" data-pick="DataRoot" data-folder>Elegir</button></div></div>
+        <div class="row"><div><label>Componentes (Agility SDK + DLSS)</label><p>Los baja de Microsoft y NVIDIA, los verifica e instala solos al lado del launcher (~310 MB).</p></div><button class="btn pri" id="depsBtn" type="button">Instalar componentes</button></div>
         <div class="row"><div><label>Agility SDK</label><p>Opcional (Windows 10).</p></div><div class="path"><input type="text" data-k="AgilityDir"><button class="btn" data-pick="AgilityDir" data-folder>Elegir</button></div></div>
         <div class="row"><div><label>Streamline / DLSS</label><p>Opcional.</p></div><div class="path"><input type="text" data-k="StreamlineDir"><button class="btn" data-pick="StreamlineDir" data-folder>Elegir</button></div></div>
         <div class="row"><div><label>VIper</label><p>Necesario para cargar mods.</p></div><div class="path"><input type="text" data-k="ViperExe"><button class="btn" data-pick="ViperExe">Elegir</button></div></div>
@@ -289,6 +291,13 @@ function quick(){
     .map(([a,b])=>`<span class="chip">${a} <b>${b}</b></span>`).join("");
 }
 const quickEl=document.getElementById("quick");
+
+// ---- Componentes ----
+document.getElementById("depsBtn").onclick=async e=>{
+  const b=e.target;b.disabled=true;window.__deps=t=>{b.textContent=t;};
+  try{toast(await call("deps_install"),"ok");const r=await call("init");cfg=r.config;bind();}catch(x){toast(x,"err");}
+  b.disabled=false;b.textContent="Instalar componentes";
+};
 
 // ---- Reportes ----
 let repData=null;
@@ -364,6 +373,7 @@ call("init").then(r=>{cfg=r.config;hw=r.hw;ver.textContent="v"+r.version;hwcpu.t
   if(!cfg.GameExe||!cfg.Runtime){toast("Elegí el juego y el runtime en Rutas para empezar.");}
   call("precache_needed",{config:cfg}).then(n=>{if(n)toast("Primera vez con esta versión: al darle JUGAR se precargan los shaders y pipelines (unos minutos, una sola vez) para que el juego no se trabe.");});
   call("report",{config:cfg}).then(r=>{if(r.crashes>0)showReport(r,"El juego se cerró con un error");});
+  call("deps_missing").then(m=>{if(m.length)toast("Faltan componentes: "+m.join(" y ")+". Instalalos en Rutas → Instalar componentes.","err");});
   call("verify",{config:cfg}).then(v=>{
     if(v.launcher_ok&&v.victory_ok){toast("Archivos al día con GitHub ("+v.release+")","ok");return;}
     const what=[!v.launcher_ok&&"launcher (hay v"+v.launcher_remote+")",!v.victory_ok&&"victory.exe"].filter(Boolean).join(" y ");

@@ -6,6 +6,11 @@ Fork optimizado para **NVIDIA RTX** y **AMD Ryzen (Zen 4 / `znver4`)** basado en
 
 ---
 
+## Novedades en `v2.5.1` (2026-12-01)
+- **Componentes automáticos:** en Rutas → *Instalar componentes*, el launcher baja el Agility SDK 1.619.6 (Microsoft) y Streamline 2.14.16 / DLSS (NVIDIA) de sus fuentes oficiales, verifica el SHA-256 y completa las rutas solo. Si faltan, avisa al abrir.
+- **Saltear intro** (de Vael, `VICTORY_SKIP_BINK`): saltea los logos y videos del inicio; llega al mundo en ~68 s en vez de ~110 s. Prendido por defecto.
+- En una PC sin disco F:, los datos del port van a una carpeta `data` al lado del launcher.
+
 ## Novedades en `v2.5.0` (2026-12-01)
 - **Multijugador 0.3:** red de verdad, sin archivos de texto. El mod manda UDP por 127.0.0.1 y el launcher hace de puente con el otro jugador.
   - **F2** te sube de acompañante al auto del otro (o te baja).

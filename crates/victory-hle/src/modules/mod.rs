@@ -10,6 +10,7 @@
 
 #[cfg(windows)]
 pub mod apu;
+pub mod bink;
 pub mod audio;
 pub mod d3d12x;
 pub mod display;

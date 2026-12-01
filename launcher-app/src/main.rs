@@ -39,7 +39,7 @@ fn defaults() -> Value {
         "Fullscreen": true, "Af": "16", "Uncapped": true, "NoMotionBlur": true, "NoHeatHaze": true, "NoDecalDefrag": true,
         "Ambient": "1.2", "AmbientAir": "1.5",
         "ThinThreads": "auto", "WideThreads": "auto", "LandThreads": "auto", "BarMb": "auto",
-        "Mnk": false, "LogLevel": "warn", "AutoEnter": true, "ExtraEnv": "", "ModsEnabled": true,
+        "Mnk": false, "LogLevel": "warn", "AutoEnter": true, "SkipIntro": true, "ExtraEnv": "", "ModsEnabled": true,
         "MpEnabled": false, "MpHost": false, "MpName": "", "MpPeer": "", "MpPort": "27960"
     })
 }
@@ -53,6 +53,11 @@ fn load_config() -> Value {
                 c[k] = v;
             }
         }
+    }
+    // Sin disco F: (otra PC): los datos del port van al lado del launcher.
+    let root = s(&c, "DataRoot");
+    if root.is_empty() || !Path::new(&root).ancestors().last().is_some_and(|d| d.exists()) {
+        c["DataRoot"] = json!(here().join("data").to_string_lossy());
     }
     c
 }
@@ -138,6 +143,10 @@ fn port_env(c: &Value, hw: &Value) -> Map<String, Value> {
     }
     if !s(c, "StreamlineDir").is_empty() {
         set("VICTORY_STREAMLINE_DIR", s(c, "StreamlineDir"));
+    }
+    if b(c, "SkipIntro") {
+        // Los videos que no se repiten (logos, intro) se saltean (de Vael).
+        set("VICTORY_SKIP_BINK", "1".into());
     }
     if b(c, "AutoEnter") {
         set("VICTORY_KEYS", "35:Enter,45:Enter,55:Enter,65:Enter,80:Enter".into());
@@ -426,6 +435,82 @@ fn report_send(c: &Value, title: &str, body: &str) -> Result<Value, String> {
     Command::new("explorer").arg(url).spawn().map(|_| json!("Abriendo el reporte en el navegador")).map_err(|e| e.to_string())
 }
 
+/// Componentes que el port necesita y no se pueden poner en el zip: (nombre, URL oficial, SHA-256,
+/// carpeta dentro del paquete, carpeta destino al lado del launcher, clave de la config).
+const DEPS: [(&str, &str, &str, &str, &str, &str); 2] = [
+    (
+        "Agility SDK 1.619.6 (Microsoft)",
+        "https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/1.619.6",
+        "08f0489281401aa430fc37322d6c3fc98a8025175aacd714c10d562f4963f1e9",
+        "build/native/bin/x64",
+        "deps/agility/x64",
+        "AgilityDir",
+    ),
+    (
+        "Streamline 2.14.16 (NVIDIA, DLSS)",
+        "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip",
+        "32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b",
+        "bin/x64",
+        "deps/streamline/bin/x64",
+        "StreamlineDir",
+    ),
+];
+
+/// Qué componentes faltan (su ruta en la config vacía o sin la DLL principal).
+fn deps_missing(c: &Value) -> Vec<&'static str> {
+    let main = |key: &str| if key == "AgilityDir" { "D3D12Core.dll" } else { "sl.interposer.dll" };
+    DEPS.iter()
+        .filter(|d| {
+            let dir = s(c, d.5);
+            dir.is_empty() || !Path::new(&dir).join(main(d.5)).exists()
+        })
+        .map(|d| d.0)
+        .collect()
+}
+
+/// Baja los componentes que faltan desde sus fuentes oficiales, verifica el SHA-256, extrae lo
+/// necesario al lado del launcher y anota las rutas en la config.
+fn deps_install(show: &dyn Fn(&str)) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut cfg = load_config();
+    let mut done = Vec::new();
+    for (name, url, want, inner, dest, key) in DEPS {
+        if !deps_missing(&cfg).contains(&name) {
+            continue;
+        }
+        show(&format!("Bajando {name}…"));
+        let bytes = http_get(url)?;
+        let got: String = Sha256::digest(&bytes).iter().map(|x| format!("{x:02x}")).collect();
+        if got != want {
+            return Err(format!("{name}: el archivo bajado no coincide (SHA-256)."));
+        }
+        show(&format!("Instalando {name}…"));
+        let tmp = std::env::temp_dir().join(format!("blacksi_dep_{key}"));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+        let pkg = tmp.join("pkg.zip");
+        std::fs::write(&pkg, &bytes).map_err(|e| e.to_string())?;
+        // tar.exe de Windows 10 abre zips (y los .nupkg, que son zips); solo la carpeta que sirve.
+        let ok = Command::new("tar").arg("-xf").arg(&pkg).arg("-C").arg(&tmp).arg(inner).creation_flags(NO_WINDOW).status().is_ok_and(|s| s.success());
+        if !ok {
+            return Err(format!("{name}: no se pudo descomprimir."));
+        }
+        let target = here().join(dest);
+        let _ = std::fs::remove_dir_all(&target);
+        std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+        for entry in std::fs::read_dir(tmp.join(inner)).map_err(|e| e.to_string())?.flatten() {
+            if entry.path().is_file() {
+                std::fs::copy(entry.path(), target.join(entry.file_name())).map_err(|e| e.to_string())?;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        cfg[key] = json!(target.to_string_lossy());
+        done.push(name);
+    }
+    std::fs::write(config_path(), serde_json::to_string_pretty(&cfg).unwrap_or_default()).map_err(|e| e.to_string())?;
+    Ok(if done.is_empty() { "Los componentes ya estaban instalados".into() } else { format!("Instalado: {}", done.join(" y ")) })
+}
+
 fn mods_dir(c: &Value) -> Option<PathBuf> {
     let g = s(c, "GameExe");
     Path::new(&g).parent().filter(|_| !g.is_empty()).map(|p| p.join("mods"))
@@ -643,6 +728,14 @@ fn handle(msg: &str, hw: &Value, proxy: &EventLoopProxy<UserEvent>) {
             }
             "ips" => Ok(json!(local_ips())),
             "verify" => verify(c),
+            "deps_missing" => Ok(json!(deps_missing(&load_config()))),
+            "deps_install" => {
+                let px = proxy.clone();
+                let show = move |t: &str| {
+                    let _ = px.send_event(UserEvent::Reply(format!("window.__deps&&window.__deps({})", json!(t))));
+                };
+                deps_install(&show).map(Value::String)
+            }
             "report" => Ok(report(c, &hw)),
             "report_send" => report_send(c, args["title"].as_str().unwrap_or("reporte"), args["body"].as_str().unwrap_or("")),
             "report_skip" => {
@@ -714,6 +807,12 @@ fn main() {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(3600));
         }
+    }
+    // `--install-deps`: baja e instala el Agility SDK y Streamline sin ventana.
+    if std::env::args().any(|a| a == "--install-deps") {
+        let r = deps_install(&|t: &str| println!("{t}"));
+        let _ = std::fs::write(config_path().with_file_name("deps_result.txt"), format!("{r:?}"));
+        return;
     }
     if std::env::args().any(|a| a == "--launch") {
         let c = load_config();
