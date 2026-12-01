@@ -1,8 +1,22 @@
-# Secret Americas | Blacksi Port (`v2.2.0`)
+# Secret Americas | Blacksi Port (`v2.2.1`)
 
 Fork optimizado para **NVIDIA RTX** y **AMD Ryzen (Zen 4 / `znver4`)** basado en `foxhound` / `VIctory`, con DLSS 4 Transformer (`Preset K`), Frame Generation / Multi-FG (RTX 50), Paired Lanes (agua limpia en NVIDIA), Windows 10 Agility SDK y optimizaciones profundas de CPU/memoria.
 
 > **Este repositorio no contiene archivos, código ni assets del juego.** Necesitás tu propia copia legal.
+
+---
+
+## Novedades en `v2.2.1` (2026-11-30)
+
+- **Sin tope de 30 FPS (`VICTORY_FRAME_INTERVAL_MS=0`):** el juego esperaba el tick de 33,3 ms antes de cada present, así un frame de 40 ms se iba a 66,6 ms (15 FPS). Ahora el loader parchea la tasa del juego a "sin límite" (3 sitios del exe).
+- **Ventanas ReBAR directo a VRAM de 1 GB a 4 GB (`VICTORY_WINDOWS_BAR_MB=4096`)** en PCs con más de 18 GB de RAM.
+- **`changed_runs` compara de a 8 bytes (`shadow.rs`):** los tramos que cambian en las páginas refrescadas se recorren por palabras de 64 bits en vez de byte a byte.
+- **`tools/selftest.ps1`:** lanza el port con el mismo entorno del launcher y log detallado durante N segundos, para mediciones A/B repetibles.
+- **`tools/mp/scan.py` (experimental):** busca en memoria la posición del jugador; primer paso hacia un modo de 2 jugadores "fantasma" por UDP. Requiere PowerShell como administrador.
+
+**Medición (selftest 300 s, Series S, en la ciudad):** ~23 FPS de media (mín. 18,9 / máx. 24,7) a ~7.150 draws. El techo es el hilo de envío (~41 ms/frame: refrescos ~12, copias en VRAM ~5–6, planificar pasos en la GPU ~4–7, write watch ~4); la GPU está ocupada 5–10 ms.
+
+**Probado y descartado:** lecturas de 256 KB en `take()`, `VICTORY_FAULT_UNLOCKED=1`, preguntar al write watch por frame, `VICTORY_GPU_LOAD_MS`. Integrar upstream foxhound v0.8.2 (`SUBMIT_SPLIT`, `ASK_FIRST`) compila pero el juego crashea a los ~20 s en la carga; queda fuera de esta versión.
 
 ---
 

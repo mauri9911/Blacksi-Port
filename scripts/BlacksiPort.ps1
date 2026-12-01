@@ -3,7 +3,7 @@
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-$Version   = "v2.1.0"
+$Version   = "v2.2.1"
 $AppTitle  = "Secret Americas | Blacksi Port $Version"
 $Repo      = "F:\victory-data\foxhound"
 $GameExe   = "F:\GTAVI\GTA6-mllorente37dump\game_scarlett_master.exe"
