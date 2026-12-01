@@ -687,8 +687,34 @@ impl MenuHandler for TrainerMenu {
                 Some(&(name, model)) => {
                     // The model may need to stream in first: retried until it is.
                     g.after(0, move |g| {
+                        // La ropa de antes, por si el personaje nuevo es el mismo modelo.
+                        let before = g.player().ok().and_then(|me| {
+                            let same = me.model().ok() == Some(model);
+                            if same { viper::appearance::Outfit::of(g, &*me).ok() } else { None }
+                        });
                         g.set_player_model(model)?;
                         say(g, &alloc::format!("Jugando como {name}"));
+                        // Un modelo de protagonista creado por un mod viene sin ropa (invisible): se
+                        // viste con la de otro del mismo modelo que haya cerca, o con la de antes.
+                        let me = g.player()?;
+                        let mine = me.entity().address();
+                        let donor = g
+                            .nearby_peds(80.0)?
+                            .into_iter()
+                            .find(|n| n.entity().address() != mine && n.model().ok() == Some(model))
+                            .and_then(|n| viper::appearance::Outfit::of(g, &n).ok())
+                            .or(before);
+                        match donor {
+                            Some(o) => {
+                                let r = o.apply(g, &*me, |_, r| {
+                                    viper::log!("trainer: ropa del personaje: {r:?}");
+                                    Ok(())
+                                });
+                                o.release(g);
+                                r?;
+                            }
+                            None => viper::log!("trainer: no encontre ropa para {name}"),
+                        }
                         Ok(())
                     });
                 }

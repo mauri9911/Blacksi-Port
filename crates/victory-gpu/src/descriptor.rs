@@ -1487,6 +1487,7 @@ impl Views {
                 let i = match self.free.pop() {
                     Some(i) => {
                         self.list[i as usize].0 = view.clone();
+                        views_moved();
                         i
                     }
                     None => {
@@ -1744,6 +1745,10 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
+    // `VICTORY_FORGET_EARLY` (from Vael): a resource with no views is let go under the read lock.
+    if forget_early() && !views_read().by_resource.contains_key(&resource) {
+        return;
+    }
     let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
@@ -1758,15 +1763,103 @@ pub(crate) fn forget(resource: usize) {
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        views_moved();
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
     }
 }
 
+/// `VICTORY_FORGET_EARLY=1` (from Vael). Off by default.
+fn forget_early() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FORGET_EARLY").is_some_and(|v| v == "1"))
+}
+
+static VIEWS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+const VIEW_CACHE_MOST: usize = 8192;
+
+/// An entry was freed or used again: every thread's kept views go.
+fn views_moved() {
+    VIEWS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// `VICTORY_VIEWS_EPOCH_CACHE=1` (from Vael). Off by default.
+fn views_cached() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEWS_EPOCH_CACHE").is_some_and(|v| v == "1"))
+}
+
+struct ViewCache {
+    epoch: u64,
+    found: std::collections::HashMap<u64, View>,
+}
+
+impl ViewCache {
+    fn get(&mut self, epoch: u64, key: u64) -> Option<View> {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.found.clear();
+            return None;
+        }
+        self.found.get(&key).cloned()
+    }
+
+    fn put(&mut self, epoch: u64, key: u64, view: &View) {
+        if self.epoch != epoch {
+            return;
+        }
+        if self.found.len() >= VIEW_CACHE_MOST {
+            self.found.clear();
+        }
+        self.found.insert(key, view.clone());
+    }
+}
+
+thread_local! {
+    static VIEW_CACHE: std::cell::RefCell<ViewCache> = std::cell::RefCell::new(ViewCache { epoch: 0, found: std::collections::HashMap::new() });
+}
+
+#[cfg(test)]
+mod view_cache_tests {
+    use super::*;
+
+    #[test]
+    fn a_kept_view_is_given_only_while_the_views_have_not_moved_on() {
+        let mut c = ViewCache { epoch: 0, found: std::collections::HashMap::new() };
+        let v = View::Shader(0x1234, None);
+        assert_eq!(c.get(5, 1), None);
+        c.put(5, 1, &v);
+        assert_eq!(c.get(5, 1), Some(v.clone()));
+        assert_eq!(c.get(6, 1), None);
+        let before = VIEWS_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+        views_moved();
+        assert!(VIEWS_EPOCH.load(std::sync::atomic::Ordering::Relaxed) > before);
+    }
+}
+
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
+    // `VICTORY_VIEWS_EPOCH_CACHE` (from Vael): views named by records kept per thread until a view
+    // is let go or an entry is used again.
+    let kind = generation >> KIND_SHIFT;
+    if (kind == 0 || kind == PLACED) && views_cached() {
+        let key = u64::from(i) | u64::from(generation) << 32;
+        let epoch = VIEWS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        if let Some(v) = VIEW_CACHE.with(|c| c.borrow_mut().get(epoch, key)) {
+            return Some(v);
+        }
+        let found = view_at_locked(i, generation);
+        if let Some(view) = &found {
+            VIEW_CACHE.with(|c| c.borrow_mut().put(epoch, key, view));
+        }
+        return found;
+    }
+    view_at_locked(i, generation)
+}
+
+fn view_at_locked(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
             let views = views_read();

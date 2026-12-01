@@ -3,13 +3,13 @@
     {
       "id": "viper",
       "kind": "viper",
-      "name": "VIper — cargador de mods",
-      "version": "0.1.7",
+      "name": "VIper — cargador de mods (con red)",
+      "version": "0.1.7-b1",
       "author": "viper-community",
       "icon": "🐍",
       "description": "Necesario para todos los mods. Se instala al lado del launcher y queda configurado solo: después de instalarlo, el juego arranca con los mods de esta galería.",
-      "url": "https://github.com/mauri9911/Blacksi-Port/releases/download/mod-viper-0.1.7/viper-0.1.7.zip",
-      "sha256": "12f53f832b4ecfd3be238cdd56723e62d2839b09a21fceb144605476159ed429",
+      "url": "https://github.com/mauri9911/Blacksi-Port/releases/download/mod-viper-0.1.7-b1/viper-0.1.7-b1.zip",
+      "sha256": "3e8ad37be44983e1cd21c3cc9a8f60e9f167b6ee3cf69a7687b18bb2f2e1c242",
       "files": [
         "viper-mods.exe",
         "LICENSE.txt",
@@ -19,13 +19,13 @@
     {
       "id": "blacksi-trainer",
       "name": "Blacksi Trainer",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "author": "Blacksi (basado en el trainer de VIper)",
       "icon": "🎮",
       "description": "Menú de trucos en español: F4 abre el menú (vehículos, jugador, armas, mundo, clima, hora). F5 vehículo, F6 armas, F7 sacar búsqueda, F8 nunca buscado, F9 invencible.",
       "requires": "VIper",
-      "url": "https://github.com/mauri9911/Blacksi-Port/releases/download/mod-blacksi-trainer-0.1.0/blacksi-trainer-0.1.0.zip",
-      "sha256": "92032a85e6462670f798071cb74afe0dbeee989529711fe3b5062b86fc415435",
+      "url": "https://github.com/mauri9911/Blacksi-Port/releases/download/mod-blacksi-trainer-0.1.1/blacksi-trainer-0.1.1.zip",
+      "sha256": "276be137b33677c8ef2b018d41c740de982c623c3daf17de65eab7f253944e15",
       "files": [
         "blacksi_trainer.dll"
       ]
@@ -33,13 +33,13 @@
     {
       "id": "blacksi-mp",
       "name": "Blacksi MP — Multijugador fantasma",
-      "version": "0.1.2",
+      "version": "0.3.0",
       "author": "Blacksi",
       "icon": "👥",
-      "description": "Ves a otro jugador caminando en tu mundo (2 jugadores, misma LAN o VPN). Activalo en Mods → Multijugador y poné la IP del otro. F3 prende/apaga.",
+      "description": "Multijugador para 2 (LAN o VPN). Activalo en Mods → Multijugador, poné tu nombre y la IP del otro; uno de los dos marca \"Soy el anfitrión\". F3 prende/apaga, F2 te sube de acompañante al auto del otro. El invitado ve la hora, el clima y el tráfico del anfitrión. Necesita VIper 0.1.7-b1 o más nuevo.",
       "requires": "VIper",
-      "url": "https://github.com/mauri9911/Blacksi-Port/releases/download/mod-blacksi-mp-0.1.2/blacksi-mp-0.1.2.zip",
-      "sha256": "9d80e9e6e70fd47cdc3863468565bfc1abafb1d42f80e241e24aabc06dafd711",
+      "url": "https://github.com/mauri9911/Blacksi-Port/releases/download/mod-blacksi-mp-0.3.0/blacksi-mp-0.3.0.zip",
+      "sha256": "05499d76152a4b2e1dfc2e0b2bdaf014f60544d6d498d55de3079fd7e227f7dd",
       "files": [
         "blacksi_mp.dll"
       ]

@@ -40,7 +40,7 @@ fn defaults() -> Value {
         "Ambient": "1.2", "AmbientAir": "1.5",
         "ThinThreads": "auto", "WideThreads": "auto", "LandThreads": "auto", "BarMb": "auto",
         "Mnk": false, "LogLevel": "warn", "AutoEnter": true, "ExtraEnv": "", "ModsEnabled": true,
-        "MpEnabled": false, "MpPeer": "", "MpPort": "27960"
+        "MpEnabled": false, "MpHost": false, "MpName": "", "MpPeer": "", "MpPort": "27960"
     })
 }
 
@@ -516,22 +516,24 @@ fn mod_remove(c: &Value, m: &Value) -> Result<String, String> {
     Ok("Mod quitado".into())
 }
 
-/// Lo que el relay del multijugador necesita: carpeta del mod, puerto propio y la PC del otro.
+/// Lo que el puente del multijugador necesita: puerto por internet, la PC del otro y el rol.
 struct RelayCfg {
-    dir: PathBuf,
     port: u16,
     peer: String,
+    host: bool,
+    name: String,
 }
 static RELAY: std::sync::Mutex<Option<RelayCfg>> = std::sync::Mutex::new(None);
 
-/// Relay de blacksi-mp: un mod de VIper no tiene red, asi que el launcher manda `me.txt` por UDP a
-/// la otra PC y escribe lo que llega en `peer.txt`. Un solo hilo para toda la vida del launcher; la
-/// configuracion se cambia en caliente en `RELAY`.
+/// Donde el mod (dentro del juego) manda y recibe: el runtime solo lo deja hablar con la propia PC.
+const BRIDGE_PORT: u16 = 27961;
+
 fn relay_set(c: &Value) {
-    let cfg = mods_dir(c).filter(|_| b(c, "MpEnabled")).map(|d| RelayCfg {
-        dir: d.join("blacksi-mp"),
+    let cfg = b(c, "MpEnabled").then(|| RelayCfg {
         port: s(c, "MpPort").parse().unwrap_or(27960),
         peer: s(c, "MpPeer"),
+        host: b(c, "MpHost"),
+        name: s(c, "MpName").chars().filter(|ch| !ch.is_control()).take(24).collect(),
     });
     *RELAY.lock().unwrap() = cfg;
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -540,47 +542,56 @@ fn relay_set(c: &Value) {
     });
 }
 
+/// El puente: lo que manda el mod por 127.0.0.1 sale hacia el otro jugador, y lo que llega del otro
+/// va al mod. Cada segundo le recuerda al mod su rol (`R host` / `R guest`).
 fn relay_loop() {
-    use std::net::{ToSocketAddrs, UdpSocket};
-    let mut sock: Option<(u16, UdpSocket)> = None;
-    let mut last_sent = String::new();
-    let mut buf = [0u8; 256];
+    use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+    let mut net: Option<(u16, UdpSocket)> = None;
+    let local = UdpSocket::bind(("127.0.0.1", BRIDGE_PORT)).ok();
+    if let Some(l) = &local {
+        let _ = l.set_nonblocking(true);
+    }
+    let mut mod_addr: Option<SocketAddr> = None;
+    let mut last_role = std::time::Instant::now() - std::time::Duration::from_secs(5);
+    let mut buf = vec![0u8; 65536];
     loop {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        let guard = RELAY.lock().unwrap();
-        let Some(cfg) = guard.as_ref() else {
-            sock = None;
-            continue;
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let (port, peer, host, name) = match RELAY.lock().unwrap().as_ref() {
+            Some(c) => (c.port, c.peer.clone(), c.host, c.name.clone()),
+            None => {
+                net = None;
+                continue;
+            }
         };
-        if sock.as_ref().is_none_or(|(p, _)| *p != cfg.port) {
-            sock = UdpSocket::bind(("0.0.0.0", cfg.port)).ok().map(|u| {
+        let Some(l) = local.as_ref() else { continue };
+        if net.as_ref().is_none_or(|(p, _)| *p != port) {
+            net = UdpSocket::bind(("0.0.0.0", port)).ok().map(|u| {
                 let _ = u.set_nonblocking(true);
-                (cfg.port, u)
+                (port, u)
             });
         }
-        let Some((_, u)) = sock.as_ref() else { continue };
-        let peer = if cfg.peer.contains(':') { cfg.peer.clone() } else { format!("{}:{}", cfg.peer, cfg.port) };
-        if let Ok(me) = std::fs::read_to_string(cfg.dir.join("me.txt")) {
-            if me != last_sent && !cfg.peer.is_empty() {
-                if let Some(addr) = peer.to_socket_addrs().ok().and_then(|mut a| a.next()) {
-                    let _ = u.send_to(format!("BMP1 {me}").as_bytes(), addr);
-                }
-                last_sent = me;
+        let Some((_, u)) = net.as_ref() else { continue };
+        let peer_addr = if peer.contains(':') { peer.clone() } else { format!("{peer}:{port}") };
+        let peer_addr = (!peer.is_empty()).then(|| peer_addr.to_socket_addrs().ok().and_then(|mut a| a.next())).flatten();
+        // Del mod hacia el otro jugador.
+        while let Ok((n, from)) = l.recv_from(&mut buf) {
+            mod_addr = Some(from);
+            if let Some(to) = peer_addr {
+                let mut out = Vec::with_capacity(n + 5);
+                out.extend_from_slice(b"BMP2 ");
+                out.extend_from_slice(&buf[..n]);
+                let _ = u.send_to(&out, to);
             }
         }
-        // Lo ultimo que llego gana; escrito aparte y renombrado para que el mod no lea a medias.
-        let mut newest = None;
+        // Del otro jugador hacia el mod.
         while let Ok((n, _)) = u.recv_from(&mut buf) {
-            if let Some(body) = std::str::from_utf8(&buf[..n]).ok().and_then(|t| t.strip_prefix("BMP1 ")) {
-                newest = Some(body.to_string());
+            if let (Some(body), Some(to)) = (buf[..n].strip_prefix(b"BMP2 "), mod_addr) {
+                let _ = l.send_to(body, to);
             }
         }
-        if let Some(body) = newest {
-            let _ = std::fs::create_dir_all(&cfg.dir);
-            let tmp = cfg.dir.join("peer.tmp");
-            if std::fs::write(&tmp, body).is_ok() {
-                let _ = std::fs::rename(&tmp, cfg.dir.join("peer.txt"));
-            }
+        if let Some(to) = mod_addr.filter(|_| last_role.elapsed().as_secs() >= 1) {
+            last_role = std::time::Instant::now();
+            let _ = l.send_to(format!("R {} {name}", if host { "host" } else { "guest" }).as_bytes(), to);
         }
     }
 }
@@ -696,6 +707,13 @@ fn main() {
         });
         let _ = std::fs::write(config_path().with_file_name("precarga_progreso.txt"), format!("{r:?}"));
         return;
+    }
+    // `--bridge`: solo el puente del multijugador (sin ventana), con blacksi.json.
+    if std::env::args().any(|a| a == "--bridge") {
+        relay_set(&load_config());
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
     }
     if std::env::args().any(|a| a == "--launch") {
         let c = load_config();

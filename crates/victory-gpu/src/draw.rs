@@ -24,6 +24,18 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+/// `VICTORY_THIN_VB_ONCE=1` (from Vael, `VAEL_THIN_VB_ONCE`): vertex buffers the host list already
+/// has are not set again. Off by default.
+pub(crate) fn thin_vb_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_VB_ONCE").is_some_and(|v| v == "1"))
+}
+
+/// Whether the host list `list` already has exactly `views` (from Vael).
+pub(crate) fn vb_same(had: Option<&(usize, usize, [D3D12_VERTEX_BUFFER_VIEW; 32])>, list: usize, views: &[D3D12_VERTEX_BUFFER_VIEW]) -> bool {
+    had.is_some_and(|(of, count, set)| *of == list && *count == views.len() && set[..*count] == *views)
+}
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -560,6 +572,9 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
+    /// `VICTORY_THIN_VB_ONCE` (from Vael): the vertex buffers the host list has, as
+    /// (list, count, views); not set again while they are the same.
+    host_vb: Option<(usize, usize, [D3D12_VERTEX_BUFFER_VIEW; 32])>,
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -1493,6 +1508,7 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.host_vb = None;
         self.fresh_tables.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1771,6 +1787,7 @@ impl State {
     /// descriptors as they are now, not as they were when the title set
     /// the targets (a descriptor rewritten in between names another view).
     pub(crate) fn replay(&mut self, list: &HostList) {
+        self.host_vb = None;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -2005,7 +2022,14 @@ impl State {
         // SAFETY: an open list; the views name live host buffers.
         unsafe {
             if count > 0 {
-                l.IASetVertexBuffers(0, Some(&views[..count]));
+                let once = thin_vb_once();
+                let key = l.as_raw() as usize;
+                if !(once && vb_same(self.host_vb.as_ref(), key, &views[..count])) {
+                    l.IASetVertexBuffers(0, Some(&views[..count]));
+                    if once {
+                        self.host_vb = Some((key, count, views));
+                    }
+                }
             }
         }
         if indexed {
@@ -5056,6 +5080,10 @@ impl State {
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !pipeline.is_some_and(|p| p.rects);
+        if pipeline.is_some() && rects {
+            // The rectangles get vertex buffers of their own.
+            self.host_vb = None;
+        }
         let ran = pipeline.is_some() && (!rects || self.rectangles(list, vertices, first));
         if ran {
             // Rectangles were expanded into their own vertex buffers.

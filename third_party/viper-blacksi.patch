@@ -1,0 +1,187 @@
+diff --git a/crates/viper-layout/src/game.rs b/crates/viper-layout/src/game.rs
+index 19f2c9e..873428a 100644
+--- a/crates/viper-layout/src/game.rs
++++ b/crates/viper-layout/src/game.rs
+@@ -2930,23 +2930,31 @@ pub const COMMANDS: &[Command] = &[
+ // =================================================================================================
+ 
+ macro_rules! import_slots {
+-    ($($name:ident = $dll:literal, $rva:literal;)*) => {
++    ($($name:literal = $dll:literal, $rva:literal;)*) => {
+         /// The optional imports' slots in this build.
+-        pub const OPTIONAL_IMPORTS: &[ImportSlot] = &[$(ImportSlot { dll: $dll, name: stringify!($name), rva: $rva }),*];
++        pub const OPTIONAL_IMPORTS: &[ImportSlot] = &[$(ImportSlot { dll: $dll, name: $name, rva: $rva }),*];
+     };
+ }
+ 
+ import_slots! {
+-    GetFileAttributesW = "api-ms-win-core-file-l1-1-0.dll", 0x0679_3950;
+-    CreateDirectoryW = "api-ms-win-core-file-l1-1-0.dll", 0x0679_38F8;
+-    DeleteFileW = "api-ms-win-core-file-l1-1-0.dll", 0x0679_3908;
+-    MoveFileExW = "api-ms-win-core-file-l2-1-0.dll", 0x0679_3D88;
+-    FindFirstFileW = "api-ms-win-core-file-l1-1-0.dll", 0x0679_3920;
+-    FindNextFileW = "api-ms-win-core-file-l1-1-0.dll", 0x0679_3928;
+-    FindClose = "api-ms-win-core-file-l1-1-0.dll", 0x0679_3918;
+-    VirtualAlloc = "api-ms-win-core-memory-l1-1-0.dll", 0x0679_3A68;
+-    VirtualQueryEx = "api-ms-win-core-memory-l1-1-0.dll", 0x0679_3A78;
+-    GetCurrentProcess = "api-ms-win-core-processthreads-l1-1-0.dll", 0x0679_34A8;
++    "GetFileAttributesW" = "api-ms-win-core-file-l1-1-0.dll", 0x0679_3950;
++    "CreateDirectoryW" = "api-ms-win-core-file-l1-1-0.dll", 0x0679_38F8;
++    "DeleteFileW" = "api-ms-win-core-file-l1-1-0.dll", 0x0679_3908;
++    "MoveFileExW" = "api-ms-win-core-file-l2-1-0.dll", 0x0679_3D88;
++    "FindFirstFileW" = "api-ms-win-core-file-l1-1-0.dll", 0x0679_3920;
++    "FindNextFileW" = "api-ms-win-core-file-l1-1-0.dll", 0x0679_3928;
++    "FindClose" = "api-ms-win-core-file-l1-1-0.dll", 0x0679_3918;
++    "VirtualAlloc" = "api-ms-win-core-memory-l1-1-0.dll", 0x0679_3A68;
++    "VirtualQueryEx" = "api-ms-win-core-memory-l1-1-0.dll", 0x0679_3A78;
++    "GetCurrentProcess" = "api-ms-win-core-processthreads-l1-1-0.dll", 0x0679_34A8;
++    // Blacksi: UDP for mods (`viper::net`). The runtime keeps the title to loopback.
++    "#115" = "WS2_32.dll", 0x0679_3CA8;
++    "#23" = "WS2_32.dll", 0x0679_3D60;
++    "#2" = "WS2_32.dll", 0x0679_3CC0;
++    "#20" = "WS2_32.dll", 0x0679_3D48;
++    "#17" = "WS2_32.dll", 0x0679_3D30;
++    "#10" = "WS2_32.dll", 0x0679_3D18;
++    "#3" = "WS2_32.dll", 0x0679_3CC8;
+ }
+ 
+ /// The optional import slots of the build with this timestamp (none for an unknown build).
+diff --git a/crates/viper-patch/src/bin/viper-mods.rs b/crates/viper-patch/src/bin/viper-mods.rs
+new file mode 100644
+index 0000000..0141a44
+--- /dev/null
++++ b/crates/viper-patch/src/bin/viper-mods.rs
+@@ -0,0 +1,16 @@
++//! `viper-mods <game.exe>`: links every mod in the `mods` folder next to the game into
++//! `<game>.viper` (kept up to date, as viper.exe does) and prints that path. For launchers that
++//! start the patched copy with their own VIctory build (`victory run <game>.viper --execute`).
++fn main() {
++    let Some(game) = std::env::args_os().nth(1) else {
++        eprintln!("usage: viper-mods <game.exe>");
++        std::process::exit(2);
++    };
++    match viper_patch::easy::ensure_patched(std::path::Path::new(&game)) {
++        Ok(out) => println!("{}", out.display()),
++        Err(e) => {
++            eprintln!("{e}");
++            std::process::exit(1);
++        }
++    }
++}
+diff --git a/crates/viper-rt/src/sys.rs b/crates/viper-rt/src/sys.rs
+index 406ec9b..362b592 100644
+--- a/crates/viper-rt/src/sys.rs
++++ b/crates/viper-rt/src/sys.rs
+@@ -539,3 +539,66 @@ pub fn query(addr: usize) -> Option<Region> {
+         protect: u32_at(36),
+     })
+ }
++
++// --- UDP on loopback (Blacksi) -------------------------------------------------------------------
++
++/// A UDP socket bound to 127.0.0.1 on an ephemeral port, non-blocking. `None` if the game has no
++/// Winsock imports or the socket can't be made. (The title's runtime only lets it reach loopback.)
++pub fn udp_open() -> Option<usize> {
++    const AF_INET: i32 = 2;
++    const SOCK_DGRAM: i32 = 2;
++    const FIONBIO: i32 = 0x8004_667Eu32 as i32;
++    let startup = opt_imp!("#115": fn(u16, *mut u8) -> i32)?;
++    let socket = opt_imp!("#23": fn(i32, i32, i32) -> usize)?;
++    let bind = opt_imp!("#2": fn(usize, *const u8, i32) -> i32)?;
++    let ioctl = opt_imp!("#10": fn(usize, i32, *mut u32) -> i32)?;
++    let mut wsa = [0u8; 512];
++    // SAFETY: documented signatures; `wsa` is larger than WSADATA.
++    unsafe {
++        startup(0x0202, wsa.as_mut_ptr());
++        let s = socket(AF_INET, SOCK_DGRAM, 17);
++        if s == usize::MAX {
++            return None;
++        }
++        let addr = sockaddr_loopback(0);
++        if bind(s, addr.as_ptr(), 16) != 0 {
++            udp_close(s);
++            return None;
++        }
++        let mut on = 1u32;
++        ioctl(s, FIONBIO, &mut on);
++        Some(s)
++    }
++}
++
++/// `sockaddr_in` for 127.0.0.1:`port`.
++fn sockaddr_loopback(port: u16) -> [u8; 16] {
++    let mut a = [0u8; 16];
++    a[0..2].copy_from_slice(&2u16.to_le_bytes());
++    a[2..4].copy_from_slice(&port.to_be_bytes());
++    a[4..8].copy_from_slice(&[127, 0, 0, 1]);
++    a
++}
++
++/// Sends `data` to 127.0.0.1:`port`. False if it wasn't sent.
++pub fn udp_send(s: usize, port: u16, data: &[u8]) -> bool {
++    let Some(sendto) = opt_imp!("#20": fn(usize, *const u8, i32, i32, *const u8, i32) -> i32) else { return false };
++    let addr = sockaddr_loopback(port);
++    // SAFETY: `data` and `addr` are live for the call.
++    unsafe { sendto(s, data.as_ptr(), data.len() as i32, 0, addr.as_ptr(), 16) >= 0 }
++}
++
++/// One datagram waiting on the socket into `buf`, if any (non-blocking).
++pub fn udp_recv(s: usize, buf: &mut [u8]) -> Option<usize> {
++    let recvfrom = opt_imp!("#17": fn(usize, *mut u8, i32, i32, *mut u8, *mut i32) -> i32)?;
++    // SAFETY: `buf` is writable for its length; no source address asked for.
++    let n = unsafe { recvfrom(s, buf.as_mut_ptr(), buf.len() as i32, 0, core::ptr::null_mut(), core::ptr::null_mut()) };
++    (n >= 0).then_some(n as usize)
++}
++
++pub fn udp_close(s: usize) {
++    if let Some(close) = opt_imp!("#3": fn(usize) -> i32) {
++        // SAFETY: a socket of ours.
++        unsafe { close(s) };
++    }
++}
+diff --git a/crates/viper/src/lib.rs b/crates/viper/src/lib.rs
+index 00b2b45..c9e57b2 100644
+--- a/crates/viper/src/lib.rs
++++ b/crates/viper/src/lib.rs
+@@ -57,6 +57,7 @@ mod ids;
+ pub mod interior;
+ pub mod items;
+ pub mod menu;
++pub mod net;
+ pub mod ped_state;
+ mod player_ped;
+ pub mod query;
+diff --git a/crates/viper/src/net.rs b/crates/viper/src/net.rs
+new file mode 100644
+index 0000000..2664415
+--- /dev/null
++++ b/crates/viper/src/net.rs
+@@ -0,0 +1,28 @@
++//! UDP on loopback for mods (Blacksi): the title's runtime lets it reach 127.0.0.1 only, so a mod
++//! talks to a program on the same PC (a launcher's bridge) that carries the packets further.
++
++/// A non-blocking UDP socket on 127.0.0.1 (an ephemeral port). Closed when dropped.
++pub struct Udp(usize);
++
++impl Udp {
++    /// `None` if this build of the game has no Winsock imports or the socket can't be made.
++    pub fn open() -> Option<Udp> {
++        viper_rt::sys::udp_open().map(Udp)
++    }
++
++    /// Sends one datagram to 127.0.0.1:`port`.
++    pub fn send(&self, port: u16, data: &[u8]) -> bool {
++        viper_rt::sys::udp_send(self.0, port, data)
++    }
++
++    /// The next datagram that arrived, if any, into `buf` (its length).
++    pub fn recv(&self, buf: &mut [u8]) -> Option<usize> {
++        viper_rt::sys::udp_recv(self.0, buf)
++    }
++}
++
++impl Drop for Udp {
++    fn drop(&mut self) {
++        viper_rt::sys::udp_close(self.0);
++    }
++}

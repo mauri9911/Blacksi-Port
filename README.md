@@ -6,6 +6,14 @@ Fork optimizado para **NVIDIA RTX** y **AMD Ryzen (Zen 4 / `znver4`)** basado en
 
 ---
 
+## Novedades en `v2.5.0` (2026-12-01)
+- **Multijugador 0.3:** red de verdad, sin archivos de texto. El mod manda UDP por 127.0.0.1 y el launcher hace de puente con el otro jugador.
+  - **F2** te sube de acompañante al auto del otro (o te baja).
+  - Tu nombre aparece en tu punto del mapa en la pantalla del otro.
+  - El invitado ve la hora, el clima y el tráfico y los peatones cercanos del anfitrión.
+- **Blacksi Trainer 0.1.1:** al cambiar de personaje, el nuevo se viste con la ropa de otro del mismo modelo que haya cerca (antes quedaba invisible).
+- **VIper 0.1.7-b1:** VIper con red para mods (`third_party/viper-blacksi.patch`).
+
 ## Novedades en `v2.4.0` (2026-12-01)
 - **Galería de mods en el launcher:** VIper (el cargador), **Blacksi Trainer** (menú en español con F4) y **Blacksi MP 0.1.2** se instalan con un clic. Con mods, VIper arma una copia del juego (`<juego>.viper`) con los mods adentro, y esa copia corre sobre nuestro `victory.exe` (con DLSS: `VICTORY_VIPER_COPY=1`).
 - **Precarga de shaders y pipelines:** la primera vez con cada `victory.exe`, el launcher traduce los shaders del juego y prepara las pipelines conocidas, mostrando el %, para que el juego no se trabe (unos 8 minutos en una RTX 5060 Ti con un Ryzen 5 7500X3D).

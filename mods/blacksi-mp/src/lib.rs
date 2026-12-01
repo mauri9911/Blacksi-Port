@@ -1,43 +1,118 @@
-﻿//! Blacksi MP: multijugador "fantasma" para 2.
+﻿//! Blacksi MP 0.2: multijugador "fantasma" para 2, con auto compartido y el mundo del anfitrión.
 //!
-//! Cada 100 ms el mod escribe la posicion y el rumbo del jugador en `mods\blacksi-mp\me.txt` y lee
-//! la del otro de `mods\blacksi-mp\peer.txt`. El launcher de Blacksi Port hace de relay: manda
-//! `me.txt` por UDP a la otra PC y escribe lo que llega en `peer.txt` (un mod de VIper no tiene red).
+//! Cada 100 ms el mod manda un paquete por UDP a 127.0.0.1:27961, donde escucha el puente del
+//! launcher de Blacksi Port, y recibe por el mismo socket lo del otro jugador. (El runtime solo deja
+//! que el juego hable con la propia PC: el launcher lleva los paquetes por internet.) El puente
+//! también avisa el rol con una línea `R host` o `R guest`.
 //!
-//! El otro jugador aparece como un ped (con tu mismo modelo) que camina o corre hacia donde esta,
-//! con un punto amigo en el mapa. Si se aleja mas de 15 m o no llega nada por 5 s se teletransporta
-//! o desaparece.
+//! Paquete, una línea por cosa:
+//! - `P seq x y z rumbo`: el jugador.
+//! - `C modelo x y z rumbo asiento`: el auto en el que va (asiento -1 = maneja).
+//! - `T hora minuto` y `W de a mezcla`: la hora y el clima (solo el anfitrión).
+//! - `V id modelo x y z rumbo` / `N id modelo x y z rumbo`: autos y peatones cercanos (anfitrión).
+//!
+//! Del otro lado: el otro jugador es un ped con tu modelo; si va en auto, aparece su auto (o, si
+//! va en el tuyo, se sienta en tu auto). El invitado, además, copia la hora, el clima y el tráfico y
+//! los peatones cercanos del anfitrión: el suyo propio se apaga y en su lugar aparecen "títeres".
 //!
 //! | Accion       | Tecla | Que hace                          |
 //! |--------------|-------|-----------------------------------|
+//! | `mp_ride`    | F2    | Subirte al auto del otro / bajarte. |
 //! | `mp_toggle`  | F3    | Prende / apaga el multijugador.   |
 
 #![no_std]
 
 extern crate alloc;
 
-use alloc::format;
+use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::fmt::Write;
 
-use viper::{BlipType, Flow, Game, Gait, Key, Mod, RelationshipGroup, Result, ScriptHandle, Vec3};
+use viper::net::Udp;
+use viper::{BlipType, Flow, Game, Gait, Key, Mod, Model, RelationshipGroup, Result, ScriptHandle, Seat, Vec3};
 
 const TICK_MS: u64 = 100;
-/// Sin datos del otro por este tiempo: el fantasma se va.
+/// Donde escucha el puente del launcher (en la propia PC).
+const BRIDGE_PORT: u16 = 27961;
+/// Sin datos del otro por este tiempo: el fantasma (y los títeres) se van.
 const STALE_MS: u64 = 5_000;
-/// Mas lejos que esto: teletransporte en vez de caminar.
+/// Más lejos que esto: teletransporte en vez de caminar.
 const SNAP_M: f32 = 15.0;
-/// Mas cerca que esto: se queda quieto mirando a donde mira el otro.
+/// Más cerca que esto: se queda quieto mirando a donde mira el otro.
 const NEAR_M: f32 = 0.8;
+/// El mundo que se copia: radio y cuántos autos y peatones como mucho.
+const WORLD_M: f32 = 80.0;
+const MAX_CARS: usize = 10;
+const MAX_PEDS: usize = 10;
+/// Por tick, para no trabar un frame: títeres creados y cosas propias borradas.
+const SPAWNS_PER_TICK: usize = 3;
+const DELETES_PER_TICK: usize = 8;
+/// La hora y el clima se corrigen cada tanto, no en cada tick.
+const WORLD_SYNC_MS: u64 = 5_000;
+
+#[derive(Clone, Copy)]
+struct Car {
+    model: u64,
+    at: Vec3,
+    heading: f32,
+    seat: i32,
+}
+
+#[derive(Clone, Copy)]
+struct Thing {
+    id: u64,
+    car: bool,
+    model: u64,
+    at: Vec3,
+    heading: f32,
+}
+
+#[derive(Default)]
+struct Packet {
+    seq: u64,
+    at: Option<(Vec3, f32)>,
+    car: Option<Car>,
+    clock: Option<(u32, u32)>,
+    weather: Option<(u32, u32, f32)>,
+    things: Vec<Thing>,
+    name: Option<String>,
+}
+
+/// Un títere: su handle, si es auto, el modelo y la última posición (para la velocidad).
+struct Puppet {
+    handle: ScriptHandle,
+    car: bool,
+    model: u64,
+    last: Option<(Vec3, u64)>,
+}
 
 #[derive(Default)]
 struct State {
     on: bool,
     seq: u64,
+    host: bool,
+    udp: Option<Udp>,
     ghost: Option<ScriptHandle>,
+    ghost_blip: Option<viper::Blip>,
+    /// Cuándo apareció el fantasma; a los 4 s se lo vuelve a vestir (la primera ropa a veces
+    /// llega antes de que el modelo termine de cargar y queda invisible).
+    ghost_born: Option<u64>,
+    /// Tu nombre (lo manda el launcher con el rol) y el del otro, ya puesto en su punto del mapa.
+    my_name: String,
+    shown_name: String,
+    ghost_car: Option<(ScriptHandle, u64)>,
+    ghost_car_last: Option<(Vec3, u64)>,
     peer_seq: u64,
     peer_seen_at: u64,
     walking_to: Option<Vec3>,
+    puppets: BTreeMap<u64, Puppet>,
+    mirroring: bool,
+    world_synced_at: u64,
+    diag_at: u64,
+    diag_ticks: u32,
 }
 
 viper::register!(register);
@@ -51,7 +126,7 @@ fn register(m: &mut Mod) {
         g.every(TICK_MS, move |g| {
             let mut st = s.borrow_mut();
             if st.on {
-                // Un error de un tick (modelo cargando, ped que se fue) no corta el multijugador.
+                // Un error de un tick (modelo cargando, algo que se fue) no corta el multijugador.
                 if let Err(e) = tick(g, &mut st) {
                     viper::log!("blacksi-mp: {e:?}");
                 }
@@ -61,18 +136,67 @@ fn register(m: &mut Mod) {
         g.notify("Blacksi MP listo (F3 prende/apaga).")
     });
 
+    // F2: subirse de acompañante al auto del otro jugador (o bajarse del auto en el que estés).
+    let s = st.clone();
+    m.action("mp_ride", Key::F2, move |g| {
+        let st = s.borrow();
+        let me = g.player()?;
+        if let Some(v) = me.vehicle()? {
+            me.leave_vehicle(&v)?;
+            return Ok(());
+        }
+        let Some(car) = st.ghost_car.and_then(|(h, _)| g.vehicle_from_handle(h)).filter(|v| v.is_alive()) else {
+            return g.notify("El otro jugador no esta en un auto.");
+        };
+        if dist(car.position()?, me.position()?) > 12.0 {
+            return g.notify("Acercate al auto del otro jugador.");
+        }
+        let seats = car.passenger_seats()?;
+        let free = (0..seats.min(8) as u8).map(Seat::Passenger).find(|&s| car.is_seat_free(s).unwrap_or(false));
+        match free {
+            Some(seat) => me.put_in_vehicle(&car, seat),
+            None => g.notify("No hay asiento libre."),
+        }
+    });
+
     let s = st;
     m.action("mp_toggle", Key::F3, move |g| {
         let mut st = s.borrow_mut();
         st.on = !st.on;
         if !st.on {
-            remove_ghost(g, &mut st);
+            remove_all(g, &mut st);
         }
         g.notify(if st.on { "Multijugador: ON" } else { "Multijugador: OFF" })
     });
 }
 
 fn tick(g: &Game, st: &mut State) -> Result<()> {
+    let now = g.now_ms();
+    if st.udp.is_none() {
+        st.udp = Udp::open();
+        if st.udp.is_none() {
+            viper::log!("blacksi-mp: no se pudo abrir el socket UDP");
+            return Ok(());
+        }
+    }
+    // Todo lo que llegó desde el último tick: el rol y el paquete más nuevo del otro.
+    let mut newest: Option<Packet> = None;
+    {
+        let udp = st.udp.as_ref().expect("abierto arriba");
+        let mut buf = [0u8; 16384];
+        while let Some(n) = udp.recv(&mut buf) {
+            let data = &buf[..n];
+            if data.starts_with(b"R ") {
+                // "R host Nombre" / "R guest Nombre".
+                let line = core::str::from_utf8(data).unwrap_or("");
+                let mut w = line.splitn(3, ' ').skip(1);
+                st.host = w.next() == Some("host");
+                st.my_name = w.next().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(24).collect();
+            } else if let Some(p) = parse(data) {
+                newest = Some(p);
+            }
+        }
+    }
     let me = g.player()?;
     let p = me.position()?;
     // En el menú y la carga el jugador está en el origen: no hay mundo donde poner al otro.
@@ -80,38 +204,154 @@ fn tick(g: &Game, st: &mut State) -> Result<()> {
         return Ok(());
     }
     st.seq += 1;
-    g.write_mod_file("me.txt", format!("{} {} {} {} {}", st.seq, p.x, p.y, p.z, me.heading()?).as_bytes())?;
+    // Diagnóstico cada 3 s: ritmo del mod y dónde está el fantasma respecto de vos.
+    st.diag_ticks += 1;
+    if now.saturating_sub(st.diag_at) >= 3_000 {
+        let secs = now.saturating_sub(st.diag_at).max(1) as f32 / 1000.0;
+        let ghost = st.ghost.and_then(|h| g.ped_from_handle(h));
+        match ghost {
+            Some(gp) => {
+                let at = gp.position().unwrap_or(Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+                viper::log!(
+                    "diag: {:.1} ticks/s, fantasma vivo={} en ({:.1}, {:.1}, {:.1}), a {:.1} m tuyo, modelo {:#x}",
+                    st.diag_ticks as f32 / secs, gp.is_alive(), at.x, at.y, at.z, dist(at, p),
+                    gp.model().map_or(0, |m| m.hash())
+                );
+            }
+            None => viper::log!("diag: {:.1} ticks/s, sin fantasma (handle {})", st.diag_ticks as f32 / secs, if st.ghost.is_some() { "inválido" } else { "ninguno" }),
+        }
+        st.diag_at = now;
+        st.diag_ticks = 0;
+    }
+    let packet = make_packet(g, st, p, me.heading()?)?;
+    if let Some(udp) = st.udp.as_ref() {
+        udp.send(BRIDGE_PORT, packet.as_bytes());
+    }
 
-    let now = g.now_ms();
-    if let Some((seq, at, heading)) = g.read_mod_file("peer.txt").ok().and_then(|b| parse(&b)) {
-        if seq != st.peer_seq {
-            st.peer_seq = seq;
+    if let Some(peer) = newest {
+        if peer.seq != st.peer_seq {
+            st.peer_seq = peer.seq;
             st.peer_seen_at = now;
-            follow(g, st, at, heading)?;
+            follow(g, st, &peer)?;
+            if !st.host {
+                mirror_world(g, st, &peer, now)?;
+            }
         }
     }
-    if st.ghost.is_some() && now.saturating_sub(st.peer_seen_at) > STALE_MS {
-        remove_ghost(g, st);
+    if (st.ghost.is_some() || st.mirroring) && now.saturating_sub(st.peer_seen_at) > STALE_MS {
+        remove_all(g, st);
         g.notify("El otro jugador se desconecto.")?;
     }
     Ok(())
 }
 
-/// Lleva al fantasma hacia la posicion del otro (lo crea si hace falta).
-fn follow(g: &Game, st: &mut State, at: Vec3, heading: f32) -> Result<()> {
+/// Lo que se manda: el jugador, su auto y, el anfitrión, su hora, clima y lo que hay cerca.
+fn make_packet(g: &Game, st: &State, p: Vec3, heading: f32) -> Result<String> {
+    let me = g.player()?;
+    let mut out = String::new();
+    let _ = writeln!(out, "P {} {} {} {} {}", st.seq, p.x, p.y, p.z, heading);
+    if !st.my_name.is_empty() {
+        let _ = writeln!(out, "U {}", st.my_name);
+    }
+    if let Some(v) = me.vehicle()? {
+        let mine = me.entity().address();
+        let seat = v.occupants()?.into_iter().find(|(_, o)| o.entity().address() == mine).map_or(-1, |(s, _)| s.script_index());
+        let at = v.position()?;
+        let _ = writeln!(out, "C {} {} {} {} {} {}", v.model()?.hash(), at.x, at.y, at.z, v.heading()?, seat);
+    }
+    if st.host {
+        let (h, m) = g.clock();
+        let w = g.weather_state();
+        let _ = writeln!(out, "T {h} {m}");
+        let _ = writeln!(out, "W {} {} {}", w.from, w.to, w.blend);
+        // Solo lo del juego (ambiente): el fantasma y su auto no son del mundo del anfitrión.
+        for v in g.nearby_vehicles(WORLD_M)?.into_iter().filter(|v| v.entity().is_ambient().unwrap_or(false)).take(MAX_CARS) {
+            let at = v.position()?;
+            let _ = writeln!(out, "V {} {} {} {} {} {}", v.entity().address(), v.model()?.hash(), at.x, at.y, at.z, v.heading()?);
+        }
+        for n in g.nearby_peds(WORLD_M)?.into_iter().filter(|n| n.entity().is_ambient().unwrap_or(false)).take(MAX_PEDS) {
+            let at = n.position()?;
+            let _ = writeln!(out, "N {} {} {} {} {} {}", n.entity().address(), n.model()?.hash(), at.x, at.y, at.z, n.heading()?);
+        }
+    }
+    Ok(out)
+}
+
+/// Lleva al fantasma hacia el otro: a pie, en su auto (una copia) o sentado en el tuyo.
+fn follow(g: &Game, st: &mut State, peer: &Packet) -> Result<()> {
+    let Some((at, heading)) = peer.at else { return Ok(()) };
     let ghost = match st.ghost.and_then(|h| g.ped_from_handle(h)).filter(|p| p.is_alive()) {
         Some(p) => p,
         None => {
-            // Devuelve ModelStreaming mientras carga el modelo: el proximo tick reintenta.
+            // Devuelve ModelStreaming mientras carga el modelo: el próximo tick reintenta.
             let p = g.spawn_ped(g.player()?.model()?, at, heading)?;
             p.set_relationship_group(RelationshipGroup::PLAYER)?;
-            let _ = g.add_blip_on_ped(BlipType::FRIENDLY, &p);
+            st.ghost_blip = g.add_blip_on_ped(BlipType::FRIENDLY, &p).ok();
+            st.shown_name.clear();
+            dress_like_me(g, &p);
             st.ghost = Some(p.handle()?);
+            st.ghost_born = Some(g.now_ms());
             st.walking_to = None;
             g.notify("Se conecto el otro jugador.")?;
             return Ok(());
         }
     };
+
+    if st.ghost_born.is_some_and(|t| g.now_ms().saturating_sub(t) > 4_000) {
+        st.ghost_born = None;
+        dress_like_me(g, &ghost);
+    }
+    if let (Some(blip), Some(name)) = (st.ghost_blip, peer.name.as_ref()) {
+        if *name != st.shown_name && g.set_blip_name(blip, name).is_ok() {
+            st.shown_name = name.clone();
+        }
+    }
+    if let Some(car) = peer.car {
+        let seat = Seat::from_script_index(car.seat).unwrap_or(Seat::Driver);
+        // ¿Va en tu auto? (mismo modelo, en el mismo lugar): se sienta ahí.
+        let copy_addr = st.ghost_car.and_then(|(h, _)| g.vehicle_from_handle(h)).map(|v| v.entity().address());
+        if let Some(mine) = g.player()?.vehicle()?.filter(|v| Some(v.entity().address()) != copy_addr) {
+            if mine.model()?.hash() == car.model && dist(mine.position()?, car.at) < 8.0 {
+                remove_ghost_car(g, st);
+                if !in_vehicle(&ghost, &mine)? {
+                    let _ = ghost.put_in_vehicle(&mine, seat);
+                }
+                return Ok(());
+            }
+        }
+        // Su propio auto: una copia que sigue su posición.
+        let existing = st.ghost_car.filter(|(_, m)| *m == car.model).and_then(|(h, _)| g.vehicle_from_handle(h)).filter(|v| v.is_alive());
+        let copy = match existing {
+            Some(v) => v,
+            None => {
+                remove_ghost_car(g, st);
+                let v = g.spawn_vehicle(Model::from_hash(car.model), car.at, car.heading)?;
+                st.ghost_car = Some((v.entity().handle()?, car.model));
+                st.ghost_car_last = None;
+                v
+            }
+        };
+        let now = g.now_ms();
+        let e = copy.entity();
+        e.set_position(car.at)?;
+        e.set_heading(car.heading)?;
+        if let Some((last, t)) = st.ghost_car_last {
+            let dt = now.saturating_sub(t).max(1) as f32 / 1000.0;
+            let _ = e.set_velocity(scale(sub(car.at, last), 1.0 / dt));
+        }
+        st.ghost_car_last = Some((car.at, now));
+        if !in_vehicle(&ghost, &copy)? {
+            let _ = ghost.put_in_vehicle(&copy, seat);
+        }
+        st.walking_to = None;
+        return Ok(());
+    }
+
+    // A pie.
+    if st.ghost_car.is_some() {
+        remove_ghost_car(g, st);
+        ghost.teleport(at)?;
+    }
     let here = ghost.position()?;
     let d = dist(here, at);
     if d > SNAP_M {
@@ -119,7 +359,7 @@ fn follow(g: &Game, st: &mut State, at: Vec3, heading: f32) -> Result<()> {
         ghost.set_heading(heading)?;
         st.walking_to = None;
     } else if d > NEAR_M {
-        // Se repite la orden solo si el destino cambio bastante: cada orden nueva corta el paso.
+        // Se repite la orden solo si el destino cambió bastante: cada orden nueva corta el paso.
         if st.walking_to.is_none_or(|w| dist(w, at) > 0.75) {
             ghost.go_to(at, if d > 4.0 { Gait::Run } else { Gait::Walk })?;
             st.walking_to = Some(at);
@@ -131,20 +371,190 @@ fn follow(g: &Game, st: &mut State, at: Vec3, heading: f32) -> Result<()> {
     Ok(())
 }
 
-fn remove_ghost(g: &Game, st: &mut State) {
-    if let Some(p) = st.ghost.take().and_then(|h| g.ped_from_handle(h)) {
+/// Viste a `ped` con la ropa que llevás vos (los protagonistas creados por un mod vienen sin ropa).
+fn dress_like_me(g: &Game, ped: &viper::Ped) {
+    let me = match g.player() {
+        Ok(me) => me,
+        Err(_) => return,
+    };
+    match viper::appearance::Outfit::of(g, &*me) {
+        Ok(o) => {
+            if let Err(e) = o.apply(g, ped, |_, r| {
+                viper::log!("blacksi-mp: ropa del fantasma: {r:?}");
+                Ok(())
+            }) {
+                viper::log!("blacksi-mp: no pude vestir al fantasma: {e:?}");
+            }
+            o.release(g);
+        }
+        Err(e) => viper::log!("blacksi-mp: no pude leer tu ropa: {e:?}"),
+    }
+}
+
+fn in_vehicle(p: &viper::Ped, v: &viper::Vehicle) -> Result<bool> {
+    let me = p.entity().address();
+    Ok(v.occupants()?.iter().any(|(_, o)| o.entity().address() == me))
+}
+
+/// El invitado copia el mundo del anfitrión: hora, clima, tráfico y peatones cercanos.
+fn mirror_world(g: &Game, st: &mut State, peer: &Packet, now: u64) -> Result<()> {
+    if peer.clock.is_none() && peer.things.is_empty() {
+        return Ok(());
+    }
+    if now.saturating_sub(st.world_synced_at) > WORLD_SYNC_MS {
+        st.world_synced_at = now;
+        if let Some((h, m)) = peer.clock {
+            let _ = g.set_clock(h, m);
+        }
+        if let Some((from, to, blend)) = peer.weather {
+            let _ = g.set_weather_state(from, to, blend.clamp(0.0, 1.0));
+        }
+    }
+    if !st.mirroring {
+        st.mirroring = true;
+        let _ = g.set_traffic_density(Some(0.0));
+        g.notify("Mundo del anfitrion: trafico y peatones copiados.")?;
+    }
+
+    // Lo propio del invitado (ambiente) se va de a poco: lo reemplazan los títeres.
+    let mut gone = 0;
+    for v in g.nearby_vehicles(WORLD_M)? {
+        if gone >= DELETES_PER_TICK {
+            break;
+        }
+        let empty_or_ambient = v.occupants().map_or(true, |o| o.iter().all(|(_, p)| p.entity().is_ambient().unwrap_or(true)));
+        if v.entity().is_ambient().unwrap_or(false) && empty_or_ambient {
+            let _ = v.entity().delete();
+            gone += 1;
+        }
+    }
+    for n in g.nearby_peds(WORLD_M)? {
+        if gone >= DELETES_PER_TICK {
+            break;
+        }
+        if n.entity().is_ambient().unwrap_or(false) {
+            let _ = n.entity().delete();
+            gone += 1;
+        }
+    }
+
+    // Títeres: los que ya no están en el paquete se van; los nuevos aparecen; el resto se mueve.
+    let keep: Vec<u64> = peer.things.iter().map(|t| t.id).collect();
+    let old: Vec<u64> = st.puppets.keys().copied().filter(|id| !keep.contains(id)).collect();
+    for id in old {
+        if let Some(p) = st.puppets.remove(&id) {
+            delete_handle(g, p.handle, p.car);
+        }
+    }
+    let mut made = 0;
+    for t in &peer.things {
+        let alive = st.puppets.get(&t.id).filter(|p| p.model == t.model).is_some_and(|p| exists(g, p.handle, p.car));
+        if !alive {
+            if made >= SPAWNS_PER_TICK {
+                continue;
+            }
+            if let Some(p) = st.puppets.remove(&t.id) {
+                delete_handle(g, p.handle, p.car);
+            }
+            let handle = if t.car {
+                g.spawn_vehicle(Model::from_hash(t.model), t.at, t.heading).and_then(|v| v.entity().handle())
+            } else {
+                g.spawn_ped(Model::from_hash(t.model), t.at, t.heading).and_then(|p| p.handle())
+            };
+            // ModelStreaming: el modelo se está cargando, el próximo tick lo intenta de nuevo.
+            if let Ok(handle) = handle {
+                st.puppets.insert(t.id, Puppet { handle, car: t.car, model: t.model, last: Some((t.at, now)) });
+                made += 1;
+            }
+            continue;
+        }
+        let Some(p) = st.puppets.get_mut(&t.id) else { continue };
+        if t.car {
+            if let Some(v) = g.vehicle_from_handle(p.handle) {
+                let e = v.entity();
+                let _ = e.set_position(t.at);
+                let _ = e.set_heading(t.heading);
+                if let Some((last, at_ms)) = p.last {
+                    let dt = now.saturating_sub(at_ms).max(1) as f32 / 1000.0;
+                    let _ = e.set_velocity(scale(sub(t.at, last), 1.0 / dt));
+                }
+            }
+        } else if let Some(n) = g.ped_from_handle(p.handle) {
+            let d = n.position().map_or(99.0, |h| dist(h, t.at));
+            if d > 6.0 {
+                let _ = n.teleport(t.at);
+                let _ = n.set_heading(t.heading);
+            } else if d > 1.0 {
+                let _ = n.go_to(t.at, if d > 3.0 { Gait::Run } else { Gait::Walk });
+            }
+        }
+        p.last = Some((t.at, now));
+    }
+    Ok(())
+}
+
+fn exists(g: &Game, h: ScriptHandle, car: bool) -> bool {
+    if car {
+        g.vehicle_from_handle(h).is_some_and(|v| v.is_alive())
+    } else {
+        g.ped_from_handle(h).is_some_and(|p| p.is_alive())
+    }
+}
+
+fn delete_handle(g: &Game, h: ScriptHandle, car: bool) {
+    if car {
+        if let Some(v) = g.vehicle_from_handle(h) {
+            let _ = v.entity().delete();
+        }
+    } else if let Some(p) = g.ped_from_handle(h) {
         let _ = p.entity().delete();
+    }
+}
+
+fn remove_ghost_car(g: &Game, st: &mut State) {
+    if let Some((h, _)) = st.ghost_car.take() {
+        delete_handle(g, h, true);
+    }
+    st.ghost_car_last = None;
+}
+
+fn remove_all(g: &Game, st: &mut State) {
+    if let Some(h) = st.ghost {
+        match g.ped_from_handle(h) {
+            // Si el juego no lo deja borrar, el handle se guarda para no crear otro encima.
+            Some(p) => match p.entity().delete() {
+                Ok(()) => st.ghost = None,
+                Err(e) => viper::log!("blacksi-mp: no pude borrar al fantasma: {e:?}"),
+            },
+            None => st.ghost = None,
+        }
+    }
+    remove_ghost_car(g, st);
+    for (_, p) in core::mem::take(&mut st.puppets) {
+        delete_handle(g, p.handle, p.car);
+    }
+    if st.mirroring {
+        st.mirroring = false;
+        let _ = g.set_traffic_density(None);
     }
     st.walking_to = None;
 }
 
-fn dist(a: Vec3, b: Vec3) -> f32 {
-    let (x, y, z) = (a.x - b.x, a.y - b.y, a.z - b.z);
-    libm_sqrt(x * x + y * y + z * z)
+fn sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
 }
 
-/// Raiz cuadrada sin std (Newton, alcanza para distancias en metros).
-fn libm_sqrt(v: f32) -> f32 {
+fn scale(a: Vec3, k: f32) -> Vec3 {
+    Vec3 { x: a.x * k, y: a.y * k, z: a.z * k }
+}
+
+fn dist(a: Vec3, b: Vec3) -> f32 {
+    let d = sub(a, b);
+    sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+}
+
+/// Raíz cuadrada sin std (Newton, alcanza para distancias en metros).
+fn sqrt(v: f32) -> f32 {
     if v <= 0.0 {
         return 0.0;
     }
@@ -155,12 +565,52 @@ fn libm_sqrt(v: f32) -> f32 {
     r
 }
 
-/// "seq x y z heading".
-fn parse(b: &[u8]) -> Option<(u64, Vec3, f32)> {
+/// El paquete del otro (ver el comienzo del archivo). Una línea rota se ignora.
+fn parse(b: &[u8]) -> Option<Packet> {
     let s = core::str::from_utf8(b).ok()?;
-    let mut it = s.split_ascii_whitespace();
-    let seq = it.next()?.parse().ok()?;
-    let mut f = || it.next()?.parse::<f32>().ok();
-    let (x, y, z, h) = (f()?, f()?, f()?, f()?);
-    Some((seq, Vec3 { x, y, z }, h))
+    let mut p = Packet::default();
+    for line in s.lines() {
+        let mut it = line.split_ascii_whitespace();
+        let Some(kind) = it.next() else { continue };
+        let w: Vec<&str> = it.collect();
+        let f = |i: usize| w.get(i).and_then(|v| v.parse::<f32>().ok());
+        let u = |i: usize| w.get(i).and_then(|v| v.parse::<u64>().ok());
+        let v3 = |i: usize| Some(Vec3 { x: f(i)?, y: f(i + 1)?, z: f(i + 2)? });
+        match kind {
+            "U" => {
+                let n: String = line[1..].trim().chars().filter(|c| !c.is_control()).take(24).collect();
+                if !n.is_empty() {
+                    p.name = Some(n);
+                }
+            }
+            "P" => {
+                if let (Some(seq), Some(at), Some(h)) = (u(0), v3(1), f(4)) {
+                    p.seq = seq;
+                    p.at = Some((at, h));
+                }
+            }
+            "C" => {
+                if let (Some(model), Some(at), Some(heading), Some(seat)) = (u(0), v3(1), f(4), w.get(5).and_then(|v| v.parse::<i32>().ok())) {
+                    p.car = Some(Car { model, at, heading, seat });
+                }
+            }
+            "T" => {
+                if let (Some(h), Some(m)) = (u(0), u(1)) {
+                    p.clock = Some((h as u32 % 24, m as u32 % 60));
+                }
+            }
+            "W" => {
+                if let (Some(a), Some(b), Some(c)) = (u(0), u(1), f(2)) {
+                    p.weather = Some((a as u32, b as u32, c));
+                }
+            }
+            "V" | "N" => {
+                if let (Some(id), Some(model), Some(at), Some(heading)) = (u(0), u(1), v3(2), f(5)) {
+                    p.things.push(Thing { id, car: kind == "V", model, at, heading });
+                }
+            }
+            _ => {}
+        }
+    }
+    (p.seq > 0).then_some(p)
 }

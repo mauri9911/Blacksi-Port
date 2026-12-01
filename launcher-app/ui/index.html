@@ -222,6 +222,8 @@ pre.env{max-height:330px;overflow:auto;font:12px Consolas,monospace;color:#c9c9d
       <div style="display:flex;gap:10px;align-items:center;margin-bottom:22px"><span style="color:var(--muted)">Cargar mods</span><label class="sw"><input type="checkbox" data-k="ModsEnabled"><span></span></label><button class="btn" id="refresh">Actualizar</button></div></div>
       <div class="card" style="margin-bottom:18px">
         <div class="row"><div><label>Multijugador (Blacksi MP)</label><p>Necesita el mod instalado en las dos PCs. Pasale tu IP al otro; por internet usen Radmin VPN o ZeroTier.</p></div><label class="sw"><input type="checkbox" data-k="MpEnabled"><span></span></label></div>
+        <div class="row"><div><label>Tu nombre</label><p>Lo ve el otro jugador en tu punto del mapa.</p></div><input type="text" data-k="MpName" maxlength="24" style="width:220px"></div>
+        <div class="row"><div><label>Soy el anfitrión</label><p>El mundo del anfitrión manda: su hora, su clima y su tráfico y peatones cercanos se copian en el juego del otro. Activalo en una sola de las dos PCs.</p></div><label class="sw"><input type="checkbox" data-k="MpHost"><span></span></label></div>
         <div class="row"><div><label>IP del otro jugador</label><p>Ej: 26.10.20.30 (puerto opcional, :27960).</p></div><input type="text" data-k="MpPeer" style="width:220px"></div>
         <div class="row"><div><label>Puerto UDP</label><p>El mismo en las dos PCs.</p></div><input type="text" class="small" data-k="MpPort"></div>
         <div class="row"><div><label>Tus IPs</label><p id="myIps">…</p></div><button class="btn" id="copyIp">Copiar</button></div>
@@ -290,9 +292,7 @@ const quickEl=document.getElementById("quick");
 
 // ---- Reportes ----
 let repData=null;
-function showReport(r,h){repData=r;repH.textContent=h;repBody.textContent=r.title+"
-
-"+r.body;rep.classList.add("on");}
+function showReport(r,h){repData=r;repH.textContent=h;repBody.textContent=r.title+"\n\n"+r.body;rep.classList.add("on");}
 repNo.onclick=()=>{rep.classList.remove("on");call("report_skip",{config:cfg});};
 repYes.onclick=async()=>{rep.classList.remove("on");try{toast(await call("report_send",{config:cfg,title:repData.title,body:repData.body}),"ok");}catch(e){toast(e,"err");}};
 document.getElementById("sendReport")&&(sendReport.onclick=async()=>showReport(await call("report",{config:cfg}),"Reporte anónimo"));
