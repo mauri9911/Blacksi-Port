@@ -3,14 +3,16 @@
     {
       "id": "blacksi-mp",
       "name": "Blacksi MP — Multijugador fantasma",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "author": "Blacksi",
       "icon": "👥",
-      "description": "Ves a otro jugador caminando en tu mundo (2 jugadores, misma LAN o VPN). Activalo en Mods → Multijugador y poné la IP del otro. F6 prende/apaga.",
+      "description": "Ves a otro jugador caminando en tu mundo (2 jugadores, misma LAN o VPN). Activalo en Mods → Multijugador y poné la IP del otro. F3 prende/apaga.",
       "requires": "VIper",
-      "url": "https://github.com/mauri9911/Blacksi-Port/releases/download/mod-blacksi-mp-0.1.0/blacksi-mp-0.1.0.zip",
-      "sha256": "c5714527d72b35133a93bc2b1ba671df257ad15206f57505fbffcc39f1b8ea88",
-      "files": ["blacksi_mp.dll"]
+      "url": "https://github.com/mauri9911/Blacksi-Port/releases/download/mod-blacksi-mp-0.1.1/blacksi-mp-0.1.1.zip",
+      "sha256": "c73d0e2c0129754c937d057b3c3336fc815d853b3e0891409877b1c4f82de80f",
+      "files": [
+        "blacksi_mp.dll"
+      ]
     }
   ]
 }
