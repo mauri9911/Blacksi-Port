@@ -1674,6 +1674,33 @@ struct Workers {
     hot: AtomicUsize,
     /// [`now_us`] of the last job begun or ended, or of the last [`hot`].
     busy_at: AtomicU64,
+    /// `VICTORY_WIDE_FIRST` (after VIcky's structural lever 3): the
+    /// submitting thread's jobs, taken by the kept threads before `jobs`
+    /// (locked inside `jobs`' lock, or alone, never around it).
+    first: Mutex<std::collections::VecDeque<Job>>,
+}
+
+/// `VICTORY_WIDE_FIRST=1` (off by default): `wide` called from the
+/// submitting thread (the frame's wall) puts its jobs ahead of everyone
+/// else's, and while it waits it runs only its own (after VIcky d1e2ecd).
+fn wide_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_FIRST").is_some_and(|v| v == "1"))
+}
+
+/// Whether this thread is the submitting thread (`victory-submit`).
+fn on_submitting() -> bool {
+    thread_local!(static MINE: bool = std::thread::current().name() == Some("victory-submit"));
+    MINE.with(|m| *m)
+}
+
+/// The next job for a kept thread, `jobs` held: the submitting thread's
+/// first (with `VICTORY_WIDE_FIRST`), then the shared queue's.
+fn take_next(workers: &Workers, jobs: &mut std::collections::VecDeque<Job>, first_set: bool) -> Option<Job> {
+    if first_set && let Some(job) = workers.first.lock().unwrap_or_else(|e| e.into_inner()).pop_front() {
+        return Some(job);
+    }
+    jobs.pop_front()
 }
 
 /// Microseconds since the first call (for [`Workers::busy_at`]).
@@ -1797,6 +1824,7 @@ fn workers() -> &'static Workers {
         there: std::sync::atomic::AtomicUsize::new(0),
         hot: AtomicUsize::new(0),
         busy_at: AtomicU64::new(0),
+        first: Mutex::new(std::collections::VecDeque::new()),
     });
     STARTED.call_once(|| {
         for i in 0..wide_threads() {
@@ -1821,7 +1849,7 @@ fn workers() -> &'static Workers {
                             }
                         }
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(job) = jobs.pop_front() {
+                        if let Some(job) = take_next(workers, &mut jobs, wide_first()) {
                             workers.there.fetch_sub(1, Ordering::AcqRel);
                             break 'found job;
                         }
@@ -1829,7 +1857,7 @@ fn workers() -> &'static Workers {
                             continue;
                         }
                         jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
-                        if let Some(job) = jobs.pop_front() {
+                        if let Some(job) = take_next(workers, &mut jobs, wide_first()) {
                             workers.there.fetch_sub(1, Ordering::AcqRel);
                             break 'found job;
                         }
@@ -1864,8 +1892,15 @@ fn wide(jobs: Vec<Job>) {
     // takes what nobody took.
     let wake = (jobs.len() - 1).min(wide_threads());
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let first = wide_first() && on_submitting();
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        // (Inside the shared queue's lock: no kept thread misses the word.)
+        let mut firsts = first.then(|| workers.first.lock().unwrap_or_else(|e| e.into_inner()));
+        let queue = match firsts.as_mut() {
+            Some(firsts) => &mut **firsts,
+            None => &mut *queue,
+        };
         for job in jobs {
             let left = left.clone();
             workers.there.fetch_add(1, Ordering::AcqRel);
@@ -1884,8 +1919,9 @@ fn wide(jobs: Vec<Job>) {
     } else {
         (0..wake).for_each(|_| workers.more.notify_one());
     }
+    let own = if first { &workers.first } else { &workers.jobs };
     loop {
-        let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        let job = own.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
         match job {
             Some(job) => {
                 workers.there.fetch_sub(1, Ordering::AcqRel);
@@ -2165,6 +2201,32 @@ pub(crate) fn back_line(frames: f64) {
 #[cfg(test)]
 mod wide_tests {
     use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
+
+    /// `VICTORY_WIDE_FIRST`: a kept thread takes the submitting thread's
+    /// jobs before the shared queue's, and only with the switch set.
+    #[test]
+    fn kept_threads_take_the_first_queue_first() {
+        use std::collections::VecDeque;
+        let w = super::Workers {
+            jobs: std::sync::Mutex::new(VecDeque::new()),
+            more: std::sync::Condvar::new(),
+            there: AtomicUsize::new(0),
+            hot: AtomicUsize::new(0),
+            busy_at: std::sync::atomic::AtomicU64::new(0),
+            first: std::sync::Mutex::new(VecDeque::new()),
+        };
+        let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let job = |n: u32| -> Job {
+            let ran = ran.clone();
+            Box::new(move || ran.lock().unwrap().push(n))
+        };
+        let mut shared: VecDeque<Job> = VecDeque::from([job(1)]);
+        w.first.lock().unwrap().push_back(job(2));
+        super::take_next(&w, &mut shared, false).unwrap()();
+        super::take_next(&w, &mut shared, true).unwrap()();
+        assert!(super::take_next(&w, &mut shared, false).is_none());
+        assert_eq!(*ran.lock().unwrap(), [1, 2]);
+    }
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

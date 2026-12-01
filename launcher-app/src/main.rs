@@ -1,4 +1,4 @@
-// Secret Americas | Blacksi Port - launcher: una ventana propia (WebView2) sin consola.
+﻿// Secret Americas | Blacksi Port - launcher: una ventana propia (WebView2) sin consola.
 #![windows_subsystem = "windows"]
 
 use serde_json::{json, Map, Value};
@@ -13,6 +13,8 @@ use wry::WebViewBuilder;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const NO_WINDOW: u32 = 0x0800_0000;
 /// Indice de mods publicado en el repo; solo se instalan zips de este repo.
+/// Qué versión está publicada en GitHub: launcher, victory.exe (sha256) y la release.
+const MANIFEST: &str = "https://raw.githubusercontent.com/mauri9911/Blacksi-Port/main/release/manifest.json";
 const MOD_INDEX: &str = "https://raw.githubusercontent.com/mauri9911/Blacksi-Port/main/mods/index.json";
 const MOD_URL_PREFIX: &str = "https://github.com/mauri9911/Blacksi-Port/";
 
@@ -140,6 +142,8 @@ fn port_env(c: &Value, hw: &Value) -> Map<String, Value> {
     if b(c, "AutoEnter") {
         set("VICTORY_KEYS", "35:Enter,45:Enter,55:Enter,65:Enter,80:Enter".into());
     }
+    // Las tareas del hilo de submit pasan primero en la cola de los hilos anchos (VIcky): +0.38 fps medido.
+    set("VICTORY_WIDE_FIRST", "1".into());
     if s(c, "Af") != "off" {
         set("VICTORY_FORCE_AF", s(c, "Af"));
     }
@@ -197,10 +201,15 @@ fn launch(c: &Value, hw: &Value) -> Result<String, String> {
     let game = s(c, "GameExe");
     let runtime = s(c, "Runtime");
     if !Path::new(&game).exists() {
-        return Err("Elegí el ejecutable del juego.".into());
+        return Err("ElegÃ­ el ejecutable del juego.".into());
     }
     if !Path::new(&runtime).exists() {
-        return Err("Elegí el victory.exe del port.".into());
+        return Err("ElegÃ­ el victory.exe del port.".into());
+    }
+    // Sin salida de audio el juego nunca vacÃ­a su cola de audio y frena en la carga (assert en
+    // +0x4dcbc9d, Marvisak/VIctory#222): pasa con el audio solo por HDMI y el monitor apagado.
+    if !has_audio_output() {
+        return Err("No hay ninguna salida de audio activa (Â¿monitor HDMI apagado?). Sin audio el juego crashea en la carga: prendÃ© el monitor o conectÃ¡ auriculares/parlantes.".into());
     }
     let root = PathBuf::from(s(c, "DataRoot"));
     for d in ["cache_fox", "data_fox", "state_fox"] {
@@ -229,8 +238,39 @@ fn launch(c: &Value, hw: &Value) -> Result<String, String> {
         cmd.env(k, v.as_str().unwrap_or_default());
     }
     cmd.stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?)).stderr(Stdio::from(log)).creation_flags(NO_WINDOW);
-    cmd.spawn().map_err(|e| format!("No arrancó: {e}"))?;
+    cmd.spawn().map_err(|e| format!("No arrancÃ³: {e}"))?;
     Ok(if with_mods { "Lanzado con mods (VIper)".into() } else { "Lanzado".into() })
+}
+
+/// Si Windows tiene al menos una salida de audio presente (endpoints de render `{0.0.0...}`).
+/// Si la consulta falla, se asume que sÃ­, para no bloquear el lanzamiento por un error propio.
+fn has_audio_output() -> bool {
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command", "@(Get-PnpDevice -Class AudioEndpoint -PresentOnly -Status OK -ErrorAction SilentlyContinue | ? { $_.InstanceId -like '*{0.0.0.00000000}*' }).Count"])
+        .creation_flags(NO_WINDOW)
+        .output();
+    match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().map_or(true, |n| n > 0),
+        _ => true,
+    }
+}
+
+/// Compara el launcher y el victory.exe locales con el manifiesto publicado en GitHub.
+fn verify(c: &Value) -> Result<Value, String> {
+    use sha2::{Digest, Sha256};
+    let m: Value = serde_json::from_slice(&http_get(MANIFEST)?).map_err(|e| e.to_string())?;
+    let remote_launcher = m["launcher"].as_str().unwrap_or_default();
+    let remote_victory = m["victory_sha256"].as_str().unwrap_or_default();
+    let local_victory = std::fs::read(s(c, "Runtime"))
+        .map(|b| Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect::<String>())
+        .unwrap_or_default();
+    Ok(json!({
+        "launcher_ok": remote_launcher.is_empty() || remote_launcher == VERSION,
+        "launcher_remote": remote_launcher,
+        "victory_ok": remote_victory.is_empty() || remote_victory == local_victory,
+        "release": m["release"],
+        "url": m["url"],
+    }))
 }
 
 fn mods_dir(c: &Value) -> Option<PathBuf> {
@@ -249,7 +289,7 @@ fn mod_list(c: &Value) -> Value {
         Err(e) => {
             let local = here().join("mods").join("index.json");
             let v = std::fs::read(&local).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(json!({"mods": []}));
-            (v, json!(format!("Sin conexión al índice ({e}); lista local.")))
+            (v, json!(format!("Sin conexiÃ³n al Ã­ndice ({e}); lista local.")))
         }
     };
     let dir = mods_dir(c);
@@ -275,7 +315,7 @@ fn mod_list(c: &Value) -> Value {
 
 fn mod_install(c: &Value, m: &Value) -> Result<String, String> {
     use sha2::{Digest, Sha256};
-    let dir = mods_dir(c).ok_or("Elegí primero el ejecutable del juego.")?;
+    let dir = mods_dir(c).ok_or("ElegÃ­ primero el ejecutable del juego.")?;
     let url = m["url"].as_str().unwrap_or("");
     if !url.starts_with(MOD_URL_PREFIX) {
         return Err("La URL del mod no es del repo de Blacksi Port.".into());
@@ -427,6 +467,7 @@ fn handle(msg: &str, hw: &Value, proxy: &EventLoopProxy<UserEvent>) {
                 std::fs::write(config_path(), serde_json::to_string_pretty(c).unwrap_or_default()).map(|_| json!("Guardado")).map_err(|e| e.to_string())
             }
             "ips" => Ok(json!(local_ips())),
+            "verify" => verify(c),
             "pick" => {
                 let d = rfd::FileDialog::new();
                 let picked = if args["folder"].as_bool().unwrap_or(false) {
@@ -460,6 +501,14 @@ fn handle(msg: &str, hw: &Value, proxy: &EventLoopProxy<UserEvent>) {
 }
 
 fn main() {
+    // `--launch`: arranca el juego con blacksi.json sin abrir la ventana (mediciones, accesos directos).
+    if std::env::args().any(|a| a == "--launch") {
+        let c = load_config();
+        if let Err(e) = launch(&c, &hardware()) {
+            let _ = std::fs::write(config_path().with_file_name("launch_error.txt"), e);
+        }
+        return;
+    }
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let window = WindowBuilder::new()
@@ -467,6 +516,7 @@ fn main() {
         .with_inner_size(tao::dpi::LogicalSize::new(1120.0, 700.0))
         .with_min_inner_size(tao::dpi::LogicalSize::new(960.0, 620.0))
         .with_decorations(false)
+        .with_window_icon(tao::window::Icon::from_rgba(include_bytes!("../assets/icon64.rgba").to_vec(), 64, 64).ok())
         .build(&event_loop)
         .expect("ventana");
     let hw = hardware();

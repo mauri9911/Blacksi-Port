@@ -1,6 +1,6 @@
 [package]
 name = "blacksi-launcher"
-version = "2.3.0"
+version = "2.3.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
@@ -15,6 +15,9 @@ ureq = "3"
 sha2 = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = "s"

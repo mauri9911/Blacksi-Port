@@ -6,6 +6,12 @@ Fork optimizado para **NVIDIA RTX** y **AMD Ryzen (Zen 4 / `znver4`)** basado en
 
 ---
 
+## Novedades en `v2.3.1` (2026-12-01)
+- **Crash en la pantalla de carga resuelto:** si Windows no tiene ninguna salida de audio (por ejemplo, el audio sale solo por el monitor HDMI y el monitor se apagó), el juego nunca vacía su cola de audio y frena a los ~15-30 s (`+0x4dcbc9d`, Marvisak/VIctory#222). El launcher ahora lo detecta antes de lanzar y te avisa.
+- **`VICTORY_WIDE_FIRST`** (portado de VIcky): las tareas del hilo de submit pasan primero en la cola de los hilos de ayuda. +0.38 fps medido (20.93 contra 20.55, una corrida de cada uno). El launcher lo activa por defecto.
+- **Verificación online:** al abrir, el launcher compara su versión y el hash de tu `victory.exe` con `release/manifest.json` de este repo y te avisa si hay que actualizar.
+- **Ícono nuevo** del launcher.
+
 ## Novedades en `v2.3.0` (2026-12-01)
 
 - **Launcher nuevo (`Blacksi Port.exe`, código en `launcher-app/`):** app propia en Rust + WebView2, sin consola. Pestañas de Inicio (Jugar + FPS en vivo), Gráficos (perfil, DLSS, preset, Frame Gen, AF, luz ambiente, efectos), Avanzado (hilos, ReBAR, log, variables extra), Mods y Rutas. La configuración se guarda en `blacksi.json` al lado del exe.
