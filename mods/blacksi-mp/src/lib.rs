@@ -48,8 +48,8 @@ const SNAP_M: f32 = 15.0;
 const NEAR_M: f32 = 0.8;
 /// El mundo que se copia: radio y cuántos autos y peatones como mucho.
 const WORLD_M: f32 = 80.0;
-const MAX_CARS: usize = 10;
-const MAX_PEDS: usize = 10;
+const MAX_CARS: usize = 20;
+const MAX_PEDS: usize = 20;
 /// Por tick, para no trabar un frame: títeres creados y cosas propias borradas.
 const SPAWNS_PER_TICK: usize = 3;
 const DELETES_PER_TICK: usize = 8;
@@ -62,6 +62,7 @@ struct Car {
     at: Vec3,
     heading: f32,
     seat: i32,
+    vel: Vec3,
 }
 
 #[derive(Clone, Copy)]
@@ -71,6 +72,9 @@ struct Thing {
     model: u64,
     at: Vec3,
     heading: f32,
+    vel: Vec3,
+    /// Salud del peatón en el juego del anfitrión (-1: no se sabe).
+    hp: i32,
 }
 
 #[derive(Default)]
@@ -88,6 +92,8 @@ struct Packet {
     wanted: Option<u32>,
     /// Ropa: "hash:variante" separados por comas.
     outfit: Option<String>,
+    /// Daño del invitado a los NPC del anfitrión: (número, id, cuánto).
+    damage: Vec<(u64, u64, i32)>,
 }
 
 /// Un títere: su handle, si es auto, el modelo y la última posición (para la velocidad).
@@ -96,6 +102,8 @@ struct Puppet {
     car: bool,
     model: u64,
     last: Option<(Vec3, u64)>,
+    /// La salud que tenía la última vez (para notar el daño que le hace el invitado).
+    hp: i32,
 }
 
 #[derive(Default)]
@@ -133,6 +141,11 @@ struct State {
     /// Lo último que se supo del otro (para la tecla de distancia).
     peer_at: Option<Vec3>,
     peer_name: String,
+    /// Daño que el invitado le hizo a títeres, a mandar al anfitrión (se repite unos segundos).
+    damage_out: Vec<(u64, u64, i32, u64)>,
+    damage_seq: u64,
+    /// Daño ya aplicado por el anfitrión (por número).
+    damage_done: Vec<u64>,
     diag_at: u64,
     diag_ticks: u32,
 }
@@ -295,6 +308,9 @@ fn tick(g: &Game, st: &mut State) -> Result<()> {
                 st.peer_name = n.clone();
             }
             extras(g, st, &peer);
+            if st.host {
+                apply_damage(g, st, &peer);
+            }
             follow(g, st, &peer)?;
             if !st.host {
                 mirror_world(g, st, &peer, now)?;
@@ -395,21 +411,46 @@ fn make_packet(g: &Game, st: &State, p: Vec3, heading: f32) -> Result<String> {
         let mine = me.entity().address();
         let seat = v.occupants()?.into_iter().find(|(_, o)| o.entity().address() == mine).map_or(-1, |(s, _)| s.script_index());
         let at = v.position()?;
-        let _ = writeln!(out, "C {} {} {} {} {} {}", v.model()?.hash(), at.x, at.y, at.z, v.heading()?, seat);
+        let vel = v.entity().velocity().unwrap_or(Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+        let _ = writeln!(out, "C {} {} {} {} {} {} {} {} {}", v.model()?.hash(), at.x, at.y, at.z, v.heading()?, seat, vel.x, vel.y, vel.z);
     }
     if st.host {
         let (h, m) = g.clock();
         let w = g.weather_state();
         let _ = writeln!(out, "T {h} {m}");
         let _ = writeln!(out, "W {} {} {}", w.from, w.to, w.blend);
-        // Solo lo del juego (ambiente): el fantasma y su auto no son del mundo del anfitrión.
-        for v in g.nearby_vehicles(WORLD_M)?.into_iter().filter(|v| v.entity().is_ambient().unwrap_or(false)).take(MAX_CARS) {
-            let at = v.position()?;
-            let _ = writeln!(out, "V {} {} {} {} {} {}", v.entity().address(), v.model()?.hash(), at.x, at.y, at.z, v.heading()?);
+        // Lo del juego (ambiente) cerca tuyo y cerca del invitado: el fantasma y su auto no.
+        let mut cars: Vec<viper::Vehicle> = g.nearby_vehicles(WORLD_M)?;
+        let mut peds: Vec<viper::Ped> = g.nearby_peds(WORLD_M)?;
+        if let Some(other) = st.peer_at {
+            cars.extend(g.entities_near(viper::EntityKind::Vehicle, other, WORLD_M).unwrap_or_default().into_iter().filter_map(|e| e.as_vehicle()));
+            peds.extend(g.peds_near(other, WORLD_M));
         }
-        for n in g.nearby_peds(WORLD_M)?.into_iter().filter(|n| n.entity().is_ambient().unwrap_or(false)).take(MAX_PEDS) {
+        let mut seen: Vec<usize> = Vec::new();
+        let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+        for v in cars.into_iter().filter(|v| v.entity().is_ambient().unwrap_or(false)) {
+            let id = v.entity().address();
+            if seen.contains(&id) || seen.len() >= MAX_CARS {
+                continue;
+            }
+            seen.push(id);
+            let (at, vel) = (v.position()?, v.entity().velocity().unwrap_or(zero));
+            let _ = writeln!(out, "V {id} {} {} {} {} {} {} {} {}", v.model()?.hash(), at.x, at.y, at.z, v.heading()?, vel.x, vel.y, vel.z);
+        }
+        let cars_seen = seen.len();
+        for n in peds.into_iter().filter(|n| n.entity().is_ambient().unwrap_or(false)) {
+            let id = n.entity().address();
+            if seen.contains(&id) || seen.len() - cars_seen >= MAX_PEDS {
+                continue;
+            }
+            seen.push(id);
             let at = n.position()?;
-            let _ = writeln!(out, "N {} {} {} {} {} {}", n.entity().address(), n.model()?.hash(), at.x, at.y, at.z, n.heading()?);
+            let hp = if n.is_alive() { n.health().unwrap_or(-1) } else { 0 };
+            let _ = writeln!(out, "N {id} {} {} {} {} {} 0 0 0 {hp}", n.model()?.hash(), at.x, at.y, at.z, n.heading()?);
+        }
+    } else {
+        for (seq, id, amount, _) in &st.damage_out {
+            let _ = writeln!(out, "D {seq} {id} {amount}");
         }
     }
     Ok(out)
@@ -469,15 +510,7 @@ fn follow(g: &Game, st: &mut State, peer: &Packet) -> Result<()> {
                 v
             }
         };
-        let now = g.now_ms();
-        let e = copy.entity();
-        e.set_position(car.at)?;
-        e.set_heading(car.heading)?;
-        if let Some((last, t)) = st.ghost_car_last {
-            let dt = now.saturating_sub(t).max(1) as f32 / 1000.0;
-            let _ = e.set_velocity(scale(sub(car.at, last), 1.0 / dt));
-        }
-        st.ghost_car_last = Some((car.at, now));
+        steer(&copy.entity(), car.at, car.vel, car.heading);
         if !in_vehicle(&ghost, &copy)? {
             let _ = ghost.put_in_vehicle(&copy, seat);
         }
@@ -554,8 +587,10 @@ fn mirror_world(g: &Game, st: &mut State, peer: &Packet, now: u64) -> Result<()>
         g.notify("Mundo del anfitrion: trafico y peatones copiados.")?;
     }
 
-    // Lo propio del invitado (ambiente) se va de a poco: lo reemplazan los títeres.
-    let mut gone = 0;
+    // Lo propio del invitado (ambiente) se va de a poco: lo reemplazan los títeres. Con estrellas
+    // no: así quedan sus patrulleros y la policía lo persigue de verdad.
+    let wanted = g.player().ok().and_then(|me| me.wanted_level().ok()).unwrap_or(0);
+    let mut gone = if wanted > 0 { DELETES_PER_TICK } else { 0 };
     for v in g.nearby_vehicles(WORLD_M)? {
         if gone >= DELETES_PER_TICK {
             break;
@@ -584,6 +619,7 @@ fn mirror_world(g: &Game, st: &mut State, peer: &Packet, now: u64) -> Result<()>
             delete_handle(g, p.handle, p.car);
         }
     }
+    st.damage_out.retain(|d| now.saturating_sub(d.3) < 3_000);
     let mut made = 0;
     for t in &peer.things {
         let alive = st.puppets.get(&t.id).filter(|p| p.model == t.model).is_some_and(|p| exists(g, p.handle, p.car));
@@ -601,7 +637,7 @@ fn mirror_world(g: &Game, st: &mut State, peer: &Packet, now: u64) -> Result<()>
             };
             // ModelStreaming: el modelo se está cargando, el próximo tick lo intenta de nuevo.
             if let Ok(handle) = handle {
-                st.puppets.insert(t.id, Puppet { handle, car: t.car, model: t.model, last: Some((t.at, now)) });
+                st.puppets.insert(t.id, Puppet { handle, car: t.car, model: t.model, last: Some((t.at, now)), hp: -1 });
                 made += 1;
             }
             continue;
@@ -609,15 +645,24 @@ fn mirror_world(g: &Game, st: &mut State, peer: &Packet, now: u64) -> Result<()>
         let Some(p) = st.puppets.get_mut(&t.id) else { continue };
         if t.car {
             if let Some(v) = g.vehicle_from_handle(p.handle) {
-                let e = v.entity();
-                let _ = e.set_position(t.at);
-                let _ = e.set_heading(t.heading);
-                if let Some((last, at_ms)) = p.last {
-                    let dt = now.saturating_sub(at_ms).max(1) as f32 / 1000.0;
-                    let _ = e.set_velocity(scale(sub(t.at, last), 1.0 / dt));
-                }
+                steer(&v.entity(), t.at, t.vel, t.heading);
             }
         } else if let Some(n) = g.ped_from_handle(p.handle) {
+            // Salud: muerto allá, muerto acá; y el daño que le hiciste vos va al anfitrión.
+            if t.hp == 0 {
+                if n.is_alive() {
+                    let _ = n.kill();
+                }
+                p.last = Some((t.at, now));
+                continue;
+            }
+            let mine = n.health().unwrap_or(-1);
+            if p.hp > 0 && mine >= 0 && mine + 5 < p.hp {
+                st.damage_seq += 1;
+                st.damage_out.push((st.damage_seq, t.id, p.hp - mine, now));
+            }
+            // La referencia para el próximo tick: lo que tiene ahora (o lo del anfitrión si no se sabe).
+            p.hp = if mine > 0 { mine } else { t.hp };
             let d = n.position().map_or(99.0, |h| dist(h, t.at));
             if d > 6.0 {
                 let _ = n.teleport(t.at);
@@ -629,6 +674,46 @@ fn mirror_world(g: &Game, st: &mut State, peer: &Packet, now: u64) -> Result<()>
         p.last = Some((t.at, now));
     }
     Ok(())
+}
+
+/// Lleva una entidad copiada hacia donde está la original sin saltos: le da su velocidad más una
+/// corrección hacia la posición; solo la teletransporta si quedó a más de 5 m.
+fn steer(e: &viper::Entity, at: Vec3, vel: Vec3, heading: f32) {
+    // Lo que tarda en llegar el paquete: la original ya avanzó un poco.
+    let target = Vec3 { x: at.x + vel.x * 0.15, y: at.y + vel.y * 0.15, z: at.z + vel.z * 0.15 };
+    let here = e.position().unwrap_or(target);
+    let off = sub(target, here);
+    if dist(here, target) > 5.0 {
+        let _ = e.set_position(target);
+        let _ = e.set_velocity(vel);
+    } else {
+        let _ = e.set_velocity(Vec3 { x: vel.x + off.x * 1.5, y: vel.y + off.y * 1.5, z: vel.z + off.z * 1.5 });
+    }
+    let _ = e.set_heading(heading);
+}
+
+/// El anfitrión aplica a sus NPC el daño que les hizo el invitado (a sus títeres).
+fn apply_damage(g: &Game, st: &mut State, peer: &Packet) {
+    if peer.damage.is_empty() {
+        return;
+    }
+    let me = g.player().ok().and_then(|p| p.position().ok());
+    let mut peds: Vec<viper::Ped> = Vec::new();
+    for center in [me, st.peer_at].into_iter().flatten() {
+        peds.extend(g.peds_near(center, WORLD_M + 40.0));
+    }
+    for &(seq, id, amount) in &peer.damage {
+        if st.damage_done.contains(&seq) {
+            continue;
+        }
+        st.damage_done.push(seq);
+        if let Some(n) = peds.iter().find(|n| n.entity().address() as u64 == id) {
+            let left = n.health().unwrap_or(0) - amount;
+            let _ = if left <= 0 { n.kill() } else { n.damage(amount) };
+        }
+    }
+    let keep = st.damage_done.len().saturating_sub(200);
+    st.damage_done.drain(..keep);
 }
 
 fn exists(g: &Game, h: ScriptHandle, car: bool) -> bool {
@@ -680,10 +765,6 @@ fn remove_all(g: &Game, st: &mut State) {
 
 fn sub(a: Vec3, b: Vec3) -> Vec3 {
     Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
-}
-
-fn scale(a: Vec3, k: f32) -> Vec3 {
-    Vec3 { x: a.x * k, y: a.y * k, z: a.z * k }
 }
 
 fn dist(a: Vec3, b: Vec3) -> f32 {
@@ -739,7 +820,13 @@ fn parse(b: &[u8]) -> Option<Packet> {
             }
             "C" => {
                 if let (Some(model), Some(at), Some(heading), Some(seat)) = (u(0), v3(1), f(4), w.get(5).and_then(|v| v.parse::<i32>().ok())) {
-                    p.car = Some(Car { model, at, heading, seat });
+                    let vel = v3(6).unwrap_or(Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+                    p.car = Some(Car { model, at, heading, seat, vel });
+                }
+            }
+            "D" => {
+                if let (Some(seq), Some(id), Some(amount)) = (u(0), u(1), w.get(2).and_then(|v| v.parse::<i32>().ok())) {
+                    p.damage.push((seq, id, amount.clamp(0, 10_000)));
                 }
             }
             "T" => {
@@ -754,7 +841,9 @@ fn parse(b: &[u8]) -> Option<Packet> {
             }
             "V" | "N" => {
                 if let (Some(id), Some(model), Some(at), Some(heading)) = (u(0), u(1), v3(2), f(5)) {
-                    p.things.push(Thing { id, car: kind == "V", model, at, heading });
+                    let vel = v3(6).unwrap_or(Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+                    let hp = w.get(9).and_then(|v| v.parse::<i32>().ok()).unwrap_or(-1);
+                    p.things.push(Thing { id, car: kind == "V", model, at, heading, vel, hp });
                 }
             }
             _ => {}
