@@ -17,7 +17,10 @@
 //!
 //! | Accion       | Tecla | Que hace                          |
 //! |--------------|-------|-----------------------------------|
+//! | `mp_chat`    | T     | Mandarle un mensaje al otro.      |
 //! | `mp_ride`    | F2    | Subirte al auto del otro / bajarte. |
+//! | `mp_goto`    | Shift+F2 | Ir a donde está el otro.       |
+//! | `mp_where`   | Shift+F3 | A qué distancia y dirección está. |
 //! | `mp_toggle`  | F3    | Prende / apaga el multijugador.   |
 
 #![no_std]
@@ -32,7 +35,7 @@ use core::cell::RefCell;
 use core::fmt::Write;
 
 use viper::net::Udp;
-use viper::{BlipType, Flow, Game, Gait, Key, Mod, Model, RelationshipGroup, Result, ScriptHandle, Seat, Vec3};
+use viper::{BlipType, Chord, Flow, Game, Gait, Key, Mod, Model, RelationshipGroup, Result, ScriptHandle, Seat, Vec3};
 
 const TICK_MS: u64 = 100;
 /// Donde escucha el puente del launcher (en la propia PC).
@@ -79,6 +82,12 @@ struct Packet {
     weather: Option<(u32, u32, f32)>,
     things: Vec<Thing>,
     name: Option<String>,
+    /// Último mensaje de chat: (número, texto).
+    chat: Option<(u64, String)>,
+    /// Nivel de búsqueda policial.
+    wanted: Option<u32>,
+    /// Ropa: "hash:variante" separados por comas.
+    outfit: Option<String>,
 }
 
 /// Un títere: su handle, si es auto, el modelo y la última posición (para la velocidad).
@@ -111,6 +120,19 @@ struct State {
     puppets: BTreeMap<u64, Puppet>,
     mirroring: bool,
     world_synced_at: u64,
+    /// Tu último mensaje (se repite en cada paquete: si uno se pierde, llega en el siguiente).
+    my_chat: Option<(u64, String)>,
+    /// El último mensaje del otro ya mostrado.
+    chat_seen: u64,
+    /// Tu ropa ya leída (se relee cada 5 s) y la del otro ya puesta en el fantasma.
+    my_outfit: String,
+    outfit_read_at: u64,
+    peer_outfit_worn: String,
+    /// La búsqueda del otro la última vez (para subir la tuya solo cuando la suya sube).
+    peer_wanted: u32,
+    /// Lo último que se supo del otro (para la tecla de distancia).
+    peer_at: Option<Vec3>,
+    peer_name: String,
     diag_at: u64,
     diag_ticks: u32,
 }
@@ -157,6 +179,42 @@ fn register(m: &mut Mod) {
             Some(seat) => me.put_in_vehicle(&car, seat),
             None => g.notify("No hay asiento libre."),
         }
+    });
+
+    // T: mandar un mensaje al otro jugador.
+    let s = st.clone();
+    m.action("mp_chat", Key::T, move |g| {
+        let s = s.clone();
+        g.ask_text("Mensaje para el otro jugador", "", move |_, text| {
+            if let Some(t) = text.map(|t| t.trim().chars().filter(|c| !c.is_control()).take(100).collect::<String>()).filter(|t| !t.is_empty()) {
+                let mut st = s.borrow_mut();
+                let n = st.my_chat.as_ref().map_or(1, |(n, _)| n + 1);
+                st.my_chat = Some((n, t));
+            }
+            Ok(())
+        })
+    });
+
+    // Shift+F2: ir a donde está el otro jugador.
+    let s = st.clone();
+    m.action("mp_goto", Chord::new(Key::F2).shift(), move |g| {
+        let st = s.borrow();
+        let Some(at) = st.peer_at else { return g.notify("No hay otro jugador conectado.") };
+        let me = g.player()?;
+        if me.vehicle()?.is_some() {
+            return g.notify("Bajate del auto primero.");
+        }
+        me.teleport(Vec3 { x: at.x + 2.0, y: at.y, z: at.z })
+    });
+
+    // Shift+F3: a qué distancia y para qué lado está el otro.
+    let s = st.clone();
+    m.action("mp_where", Chord::new(Key::F3).shift(), move |g| {
+        let st = s.borrow();
+        let Some(at) = st.peer_at else { return g.notify("No hay otro jugador conectado.") };
+        let p = g.player()?.position()?;
+        let name = if st.peer_name.is_empty() { "El otro jugador" } else { st.peer_name.as_str() };
+        g.notify(&alloc::format!("{name} esta a {:.0} m al {}.", dist(p, at), compass(at.x - p.x, at.y - p.y)))
     });
 
     let s = st;
@@ -232,6 +290,11 @@ fn tick(g: &Game, st: &mut State) -> Result<()> {
         if peer.seq != st.peer_seq {
             st.peer_seq = peer.seq;
             st.peer_seen_at = now;
+            st.peer_at = peer.at.map(|a| a.0);
+            if let Some(n) = &peer.name {
+                st.peer_name = n.clone();
+            }
+            extras(g, st, &peer);
             follow(g, st, &peer)?;
             if !st.host {
                 mirror_world(g, st, &peer, now)?;
@@ -246,10 +309,85 @@ fn tick(g: &Game, st: &mut State) -> Result<()> {
 }
 
 /// Lo que se manda: el jugador, su auto y, el anfitrión, su hora, clima y lo que hay cerca.
+/// Chat, búsqueda y ropa del otro; y tu ropa, releída cada 5 s.
+fn extras(g: &Game, st: &mut State, peer: &Packet) {
+    let now = g.now_ms();
+    if now.saturating_sub(st.outfit_read_at) > 5_000 {
+        st.outfit_read_at = now;
+        if let Ok(me) = g.player() {
+            if let Ok(o) = viper::appearance::Outfit::of(g, &*me) {
+                st.my_outfit = o.items(g).iter().map(|i| alloc::format!("{:x}:{:x}", i.hash, i.variant)).collect::<Vec<_>>().join(",");
+                o.release(g);
+            }
+        }
+    }
+    if let Some((n, text)) = &peer.chat {
+        if *n != st.chat_seen {
+            st.chat_seen = *n;
+            let who = if st.peer_name.is_empty() { "Otro jugador" } else { st.peer_name.as_str() };
+            let _ = g.notify(&alloc::format!("{who}: {text}"));
+        }
+    }
+    // Búsqueda compartida: si al otro le sube, a vos también (bajarla es de cada uno).
+    if let Some(w) = peer.wanted {
+        if w > st.peer_wanted {
+            if let Ok(me) = g.player() {
+                if me.wanted_level().is_ok_and(|mine| mine < w) {
+                    let _ = me.set_wanted_level(w);
+                }
+            }
+        }
+        st.peer_wanted = w;
+    }
+    // La ropa del otro en el fantasma, cuando cambia.
+    if let (Some(o), Some(ghost)) = (peer.outfit.as_ref(), st.ghost.and_then(|h| g.ped_from_handle(h))) {
+        if *o != st.peer_outfit_worn && st.ghost_born.is_none() {
+            if let Ok(outfit) = viper::appearance::Outfit::new(g) {
+                let items = o.split(',').filter_map(|it| {
+                    let (h, v) = it.split_once(':')?;
+                    Some(viper::appearance::Item { hash: u32::from_str_radix(h, 16).ok()?, variant: u32::from_str_radix(v, 16).ok()? })
+                });
+                let mut ok = true;
+                for it in items {
+                    ok &= outfit.add(g, it).is_ok();
+                }
+                if ok && outfit.apply(g, &ghost, |_, _| Ok(())).is_ok() {
+                    st.peer_outfit_worn = o.clone();
+                }
+                outfit.release(g);
+            }
+        }
+    }
+}
+
+/// El rumbo en palabras (norte = +y en el mapa).
+fn compass(dx: f32, dy: f32) -> &'static str {
+    let (ax, ay) = (dx.abs(), dy.abs());
+    match (ay > ax * 2.0, ax > ay * 2.0) {
+        (true, _) => if dy > 0.0 { "norte" } else { "sur" },
+        (_, true) => if dx > 0.0 { "este" } else { "oeste" },
+        _ => match (dy > 0.0, dx > 0.0) {
+            (true, true) => "noreste",
+            (true, false) => "noroeste",
+            (false, true) => "sureste",
+            (false, false) => "suroeste",
+        },
+    }
+}
+
 fn make_packet(g: &Game, st: &State, p: Vec3, heading: f32) -> Result<String> {
     let me = g.player()?;
     let mut out = String::new();
     let _ = writeln!(out, "P {} {} {} {} {}", st.seq, p.x, p.y, p.z, heading);
+    if let Some((n, t)) = &st.my_chat {
+        let _ = writeln!(out, "M {n} {t}");
+    }
+    if let Ok(w) = me.wanted_level() {
+        let _ = writeln!(out, "Q {w}");
+    }
+    if !st.my_outfit.is_empty() {
+        let _ = writeln!(out, "O {}", st.my_outfit);
+    }
     if !st.my_name.is_empty() {
         let _ = writeln!(out, "U {}", st.my_name);
     }
@@ -577,6 +715,16 @@ fn parse(b: &[u8]) -> Option<Packet> {
         let u = |i: usize| w.get(i).and_then(|v| v.parse::<u64>().ok());
         let v3 = |i: usize| Some(Vec3 { x: f(i)?, y: f(i + 1)?, z: f(i + 2)? });
         match kind {
+            "M" => {
+                let rest = line[1..].trim_start();
+                if let Some((n, t)) = rest.split_once(' ') {
+                    if let Ok(n) = n.parse::<u64>() {
+                        p.chat = Some((n, t.chars().filter(|c| !c.is_control()).take(100).collect()));
+                    }
+                }
+            }
+            "Q" => p.wanted = u(0).map(|w| w.min(6) as u32),
+            "O" => p.outfit = w.first().map(|o| o.chars().take(4000).collect()),
             "U" => {
                 let n: String = line[1..].trim().chars().filter(|c| !c.is_control()).take(24).collect();
                 if !n.is_empty() {
