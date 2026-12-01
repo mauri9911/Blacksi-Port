@@ -216,6 +216,12 @@ pre.env{max-height:330px;overflow:auto;font:12px Consolas,monospace;color:#c9c9d
     <section class="page" id="p-mods">
       <div style="display:flex;justify-content:space-between;align-items:end"><div><h2>Librería de mods</h2><p class="sub">Mods oficiales de Blacksi Port. Se instalan en la carpeta del juego y los carga VIper.</p></div>
       <div style="display:flex;gap:10px;align-items:center;margin-bottom:22px"><span style="color:var(--muted)">Cargar mods</span><label class="sw"><input type="checkbox" data-k="ModsEnabled"><span></span></label><button class="btn" id="refresh">Actualizar</button></div></div>
+      <div class="card" style="margin-bottom:18px">
+        <div class="row"><div><label>Multijugador (Blacksi MP)</label><p>Necesita el mod instalado en las dos PCs. Pasale tu IP al otro; por internet usen Radmin VPN o ZeroTier.</p></div><label class="sw"><input type="checkbox" data-k="MpEnabled"><span></span></label></div>
+        <div class="row"><div><label>IP del otro jugador</label><p>Ej: 26.10.20.30 (puerto opcional, :27960).</p></div><input type="text" data-k="MpPeer" style="width:220px"></div>
+        <div class="row"><div><label>Puerto UDP</label><p>El mismo en las dos PCs.</p></div><input type="text" class="small" data-k="MpPort"></div>
+        <div class="row"><div><label>Tus IPs</label><p id="myIps">…</p></div><button class="btn" id="copyIp">Copiar</button></div>
+      </div>
       <div class="mods" id="modList"><div class="empty">Cargando…</div></div>
     </section>
 
@@ -286,6 +292,8 @@ document.getElementById("save").onclick=()=>call("save",{config:cfg}).then(()=>t
 document.getElementById("showEnv").onclick=async()=>{const e=await call("env",{config:cfg});envOut.textContent=Object.entries(e).map(([k,v])=>k+"="+v).join("\n");};
 
 // ---- Mods ----
+call("ips").then(l=>{myIps.textContent=l.join("  ·  ")||"sin red";});
+document.getElementById("copyIp").onclick=()=>{navigator.clipboard.writeText(myIps.textContent.split("  ·  ")[0]);toast("IP copiada","ok");};
 async function loadMods(){
   const box=document.getElementById("modList");box.innerHTML='<div class="empty">Cargando…</div>';
   let r;try{r=await call("mods",{config:cfg});}catch(e){box.innerHTML=`<div class="empty">${e}</div>`;return;}

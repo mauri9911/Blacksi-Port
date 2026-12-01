@@ -37,7 +37,8 @@ fn defaults() -> Value {
         "Fullscreen": true, "Af": "16", "Uncapped": true, "NoMotionBlur": true, "NoHeatHaze": true, "NoDecalDefrag": true,
         "Ambient": "1.2", "AmbientAir": "1.5",
         "ThinThreads": "auto", "WideThreads": "auto", "LandThreads": "auto", "BarMb": "auto",
-        "Mnk": false, "LogLevel": "warn", "AutoEnter": true, "ExtraEnv": "", "ModsEnabled": true
+        "Mnk": false, "LogLevel": "warn", "AutoEnter": true, "ExtraEnv": "", "ModsEnabled": true,
+        "MpEnabled": false, "MpPeer": "", "MpPort": "27960"
     })
 }
 
@@ -311,6 +312,84 @@ fn mod_remove(c: &Value, m: &Value) -> Result<String, String> {
     Ok("Mod quitado".into())
 }
 
+/// Lo que el relay del multijugador necesita: carpeta del mod, puerto propio y la PC del otro.
+struct RelayCfg {
+    dir: PathBuf,
+    port: u16,
+    peer: String,
+}
+static RELAY: std::sync::Mutex<Option<RelayCfg>> = std::sync::Mutex::new(None);
+
+/// Relay de blacksi-mp: un mod de VIper no tiene red, asi que el launcher manda `me.txt` por UDP a
+/// la otra PC y escribe lo que llega en `peer.txt`. Un solo hilo para toda la vida del launcher; la
+/// configuracion se cambia en caliente en `RELAY`.
+fn relay_set(c: &Value) {
+    let cfg = mods_dir(c).filter(|_| b(c, "MpEnabled")).map(|d| RelayCfg {
+        dir: d.join("blacksi-mp"),
+        port: s(c, "MpPort").parse().unwrap_or(27960),
+        peer: s(c, "MpPeer"),
+    });
+    *RELAY.lock().unwrap() = cfg;
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        std::thread::spawn(relay_loop);
+    });
+}
+
+fn relay_loop() {
+    use std::net::{ToSocketAddrs, UdpSocket};
+    let mut sock: Option<(u16, UdpSocket)> = None;
+    let mut last_sent = String::new();
+    let mut buf = [0u8; 256];
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let guard = RELAY.lock().unwrap();
+        let Some(cfg) = guard.as_ref() else {
+            sock = None;
+            continue;
+        };
+        if sock.as_ref().is_none_or(|(p, _)| *p != cfg.port) {
+            sock = UdpSocket::bind(("0.0.0.0", cfg.port)).ok().map(|u| {
+                let _ = u.set_nonblocking(true);
+                (cfg.port, u)
+            });
+        }
+        let Some((_, u)) = sock.as_ref() else { continue };
+        let peer = if cfg.peer.contains(':') { cfg.peer.clone() } else { format!("{}:{}", cfg.peer, cfg.port) };
+        if let Ok(me) = std::fs::read_to_string(cfg.dir.join("me.txt")) {
+            if me != last_sent && !cfg.peer.is_empty() {
+                if let Some(addr) = peer.to_socket_addrs().ok().and_then(|mut a| a.next()) {
+                    let _ = u.send_to(format!("BMP1 {me}").as_bytes(), addr);
+                }
+                last_sent = me;
+            }
+        }
+        // Lo ultimo que llego gana; escrito aparte y renombrado para que el mod no lea a medias.
+        let mut newest = None;
+        while let Ok((n, _)) = u.recv_from(&mut buf) {
+            if let Some(body) = std::str::from_utf8(&buf[..n]).ok().and_then(|t| t.strip_prefix("BMP1 ")) {
+                newest = Some(body.to_string());
+            }
+        }
+        if let Some(body) = newest {
+            let _ = std::fs::create_dir_all(&cfg.dir);
+            let tmp = cfg.dir.join("peer.tmp");
+            if std::fs::write(&tmp, body).is_ok() {
+                let _ = std::fs::rename(&tmp, cfg.dir.join("peer.txt"));
+            }
+        }
+    }
+}
+
+/// Las IPv4 de esta PC (para pasarle al otro).
+fn local_ips() -> Vec<String> {
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command", "(Get-NetIPAddress -AddressFamily IPv4 | ?{$_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*'}).IPAddress"])
+        .creation_flags(NO_WINDOW)
+        .output();
+    out.map(|o| String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()).unwrap_or_default()
+}
+
 fn running() -> bool {
     Command::new("tasklist")
         .args(["/fi", "imagename eq victory.exe", "/nh"])
@@ -338,8 +417,16 @@ fn handle(msg: &str, hw: &Value, proxy: &EventLoopProxy<UserEvent>) {
     std::thread::spawn(move || {
         let c = &args["config"];
         let result: Result<Value, String> = match cmd.as_str() {
-            "init" => Ok(json!({"config": load_config(), "hw": hw, "version": VERSION})),
-            "save" => std::fs::write(config_path(), serde_json::to_string_pretty(c).unwrap_or_default()).map(|_| json!("Guardado")).map_err(|e| e.to_string()),
+            "init" => {
+                let c = load_config();
+                relay_set(&c);
+                Ok(json!({"config": c, "hw": hw, "version": VERSION}))
+            }
+            "save" => {
+                relay_set(c);
+                std::fs::write(config_path(), serde_json::to_string_pretty(c).unwrap_or_default()).map(|_| json!("Guardado")).map_err(|e| e.to_string())
+            }
+            "ips" => Ok(json!(local_ips())),
             "pick" => {
                 let d = rfd::FileDialog::new();
                 let picked = if args["folder"].as_bool().unwrap_or(false) {
