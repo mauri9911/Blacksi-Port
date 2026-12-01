@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Blacksi Port</title>
+<style>
+:root{
+  --bg:#07070c; --panel:rgba(22,22,34,.62); --line:rgba(255,255,255,.08); --text:#f4f4f8; --muted:#9a9ab0;
+  --pink:#ff2d95; --violet:#8b5cf6; --cyan:#22d3ee; --green:#22c55e; --red:#ef4444;
+  --grad:linear-gradient(135deg,var(--pink),var(--violet) 55%,var(--cyan));
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;background:var(--bg);color:var(--text);font:14px/1.45 "Segoe UI Variable","Segoe UI",system-ui,sans-serif;user-select:none}
+/* Fondo: atardecer de Vice con manchas que se mueven, grilla en perspectiva y grano */
+.bg{position:fixed;inset:0;overflow:hidden;z-index:0}
+.blob{position:absolute;border-radius:50%;filter:blur(90px);opacity:.55;animation:float 18s ease-in-out infinite alternate}
+.b1{width:620px;height:620px;background:#ff2d95;left:-160px;top:-180px}
+.b2{width:560px;height:560px;background:#7c3aed;right:-140px;top:60px;animation-duration:22s}
+.b3{width:520px;height:520px;background:#06b6d4;left:30%;bottom:-260px;animation-duration:26s;opacity:.35}
+@keyframes float{to{transform:translate(90px,60px) scale(1.15)}}
+.grid{position:absolute;left:-50%;right:-50%;bottom:-10%;height:55%;background-image:linear-gradient(rgba(255,45,149,.35) 1px,transparent 1px),linear-gradient(90deg,rgba(139,92,246,.35) 1px,transparent 1px);background-size:60px 60px;transform:perspective(420px) rotateX(62deg);mask-image:linear-gradient(to top,#000 10%,transparent 85%);animation:grid 3s linear infinite}
+@keyframes grid{to{background-position:0 60px}}
+.sun{position:absolute;width:340px;height:340px;right:14%;bottom:30%;border-radius:50%;background:linear-gradient(#ffd166,#ff2d95 60%,#7c3aed);opacity:.28;mask-image:repeating-linear-gradient(to bottom,#000 0 14px,transparent 14px 20px)}
+.grain{position:absolute;inset:0;opacity:.06;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence baseFrequency='.9'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E")}
+canvas#sparks{position:absolute;inset:0}
+/* Estructura */
+.app{position:relative;z-index:1;display:grid;grid-template-columns:230px 1fr;grid-template-rows:42px 1fr;height:100%}
+.titlebar{grid-column:1/3;display:flex;align-items:center;justify-content:space-between;padding:0 6px 0 18px;-webkit-app-region:drag}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;letter-spacing:.3px}
+.logo{width:22px;height:22px;border-radius:7px;background:var(--grad);box-shadow:0 0 18px #ff2d9599}
+.brand small{color:var(--muted);font-weight:500}
+.win{display:flex}
+.win button{width:46px;height:34px;border:0;background:transparent;color:var(--muted);font-size:16px;border-radius:8px;cursor:pointer;transition:.15s}
+.win button:hover{background:rgba(255,255,255,.08);color:#fff}
+.win button.x:hover{background:var(--red)}
+nav{padding:14px 12px;display:flex;flex-direction:column;gap:4px}
+nav a{display:flex;align-items:center;gap:12px;padding:11px 14px;border-radius:12px;color:var(--muted);cursor:pointer;font-weight:600;transition:.2s;position:relative}
+nav a svg{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:2}
+nav a:hover{color:#fff;background:rgba(255,255,255,.05)}
+nav a.on{color:#fff;background:linear-gradient(90deg,rgba(255,45,149,.22),rgba(139,92,246,.10));box-shadow:inset 0 0 0 1px rgba(255,45,149,.25)}
+nav a.on::before{content:"";position:absolute;left:-12px;top:10px;bottom:10px;width:3px;border-radius:3px;background:var(--grad);box-shadow:0 0 12px var(--pink)}
+nav .spacer{flex:1}
+.hwcard{margin-top:auto;padding:12px 14px;border-radius:14px;background:var(--panel);border:1px solid var(--line);font-size:12px;color:var(--muted);backdrop-filter:blur(16px)}
+.hwcard b{color:var(--text);display:block;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+main{position:relative;overflow:hidden auto;padding:8px 28px 28px 8px}
+.page{display:none;animation:in .45s cubic-bezier(.2,.8,.2,1)}
+.page.on{display:block}
+@keyframes in{from{opacity:0;transform:translateY(14px) scale(.99);filter:blur(4px)}}
+h1{font-size:44px;line-height:1;font-weight:800;letter-spacing:-1px}
+h1 span{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent;filter:drop-shadow(0 0 22px rgba(255,45,149,.45))}
+h2{font-size:20px;font-weight:700;margin-bottom:4px}
+.sub{color:var(--muted);margin:10px 0 22px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:18px 20px;backdrop-filter:blur(18px) saturate(140%);box-shadow:0 20px 60px rgba(0,0,0,.35)}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}
+/* Hero */
+.hero{display:grid;grid-template-columns:1.3fr 1fr;gap:18px;align-items:stretch;margin-top:6px}
+.heroL{padding:34px 34px 30px;position:relative;overflow:hidden}
+.heroL::after{content:"VI";position:absolute;right:-10px;bottom:-60px;font-size:230px;font-weight:900;color:transparent;-webkit-text-stroke:2px rgba(255,255,255,.06)}
+.tag{display:inline-flex;gap:6px;align-items:center;padding:5px 11px;border-radius:99px;background:rgba(255,255,255,.06);border:1px solid var(--line);font-size:12px;color:var(--muted);margin-bottom:18px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--muted)}
+.dot.live{background:var(--green);box-shadow:0 0 10px var(--green);animation:pulse 1.6s infinite}
+@keyframes pulse{50%{opacity:.35}}
+.play{margin-top:26px;position:relative;display:inline-flex;align-items:center;gap:14px;padding:18px 44px 18px 34px;border:0;border-radius:16px;cursor:pointer;color:#fff;font:800 20px "Segoe UI";letter-spacing:1px;background:var(--grad);background-size:200% 200%;animation:shift 6s ease infinite;box-shadow:0 10px 40px rgba(255,45,149,.45),0 0 0 1px rgba(255,255,255,.15) inset;transition:transform .2s,box-shadow .2s;overflow:hidden}
+.play:hover{transform:translateY(-2px) scale(1.02);box-shadow:0 16px 60px rgba(255,45,149,.65),0 0 0 1px rgba(255,255,255,.25) inset}
+.play:active{transform:scale(.98)}
+.play::after{content:"";position:absolute;top:0;left:-60%;width:40%;height:100%;background:linear-gradient(100deg,transparent,rgba(255,255,255,.45),transparent);transform:skewX(-20deg);animation:shine 3.2s ease-in-out infinite}
+@keyframes shine{0%,60%{left:-60%}100%{left:130%}}
+@keyframes shift{50%{background-position:100% 50%}}
+.play svg{width:22px;height:22px;fill:#fff}
+.play.busy{pointer-events:none;filter:saturate(.6)}
+.quick{display:flex;gap:10px;margin-top:20px;flex-wrap:wrap}
+.chip{padding:7px 12px;border-radius:10px;background:rgba(255,255,255,.05);border:1px solid var(--line);font-size:12.5px;color:var(--muted)}
+.chip b{color:#fff}
+.stats{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:20px}
+.stat{padding:14px;border-radius:14px;background:rgba(0,0,0,.25);border:1px solid var(--line)}
+.stat small{color:var(--muted);font-size:11.5px;text-transform:uppercase;letter-spacing:1px}
+.stat div{font-size:30px;font-weight:800;font-variant-numeric:tabular-nums}
+.stat div i{font-style:normal;font-size:13px;color:var(--muted);margin-left:4px}
+.spark{grid-column:1/3;width:100%;height:84px;border-radius:14px;background:rgba(0,0,0,.25);border:1px solid var(--line)}
+/* Formularios */
+.row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:13px 0;border-bottom:1px solid var(--line)}
+.row:last-child{border-bottom:0}
+.row label{font-weight:600}
+.row p{color:var(--muted);font-size:12.5px}
+.seg{display:inline-flex;padding:3px;border-radius:11px;background:rgba(0,0,0,.35);border:1px solid var(--line)}
+.seg button{border:0;background:transparent;color:var(--muted);padding:6px 12px;border-radius:8px;cursor:pointer;font:600 12.5px "Segoe UI";transition:.2s}
+.seg button.on{background:var(--grad);color:#fff;box-shadow:0 4px 14px rgba(255,45,149,.35)}
+.sw{position:relative;width:46px;height:26px;flex:none}
+.sw input{display:none}
+.sw span{position:absolute;inset:0;border-radius:99px;background:rgba(255,255,255,.12);cursor:pointer;transition:.25s}
+.sw span::after{content:"";position:absolute;left:3px;top:3px;width:20px;height:20px;border-radius:50%;background:#fff;transition:.25s cubic-bezier(.3,1.4,.5,1)}
+.sw input:checked+span{background:var(--grad);box-shadow:0 0 16px rgba(255,45,149,.5)}
+.sw input:checked+span::after{transform:translateX(20px)}
+input[type=text]{background:rgba(0,0,0,.35);border:1px solid var(--line);color:var(--text);border-radius:10px;padding:9px 12px;font:13px "Segoe UI";outline:0;transition:.2s;width:100%}
+input[type=text]:focus,textarea:focus{border-color:var(--pink);box-shadow:0 0 0 3px rgba(255,45,149,.2)}
+input.small{width:100px;text-align:center}
+textarea{width:100%;height:150px;resize:none;background:rgba(0,0,0,.35);border:1px solid var(--line);color:var(--text);border-radius:12px;padding:12px;font:12.5px Consolas,monospace;outline:0}
+.path{display:flex;gap:8px;width:62%}
+.btn{border:1px solid var(--line);background:rgba(255,255,255,.06);color:#fff;padding:9px 16px;border-radius:10px;cursor:pointer;font:600 13px "Segoe UI";transition:.2s;white-space:nowrap}
+.btn:hover{background:rgba(255,255,255,.12);transform:translateY(-1px)}
+.btn.pri{background:var(--grad);border:0;box-shadow:0 6px 20px rgba(255,45,149,.35)}
+.btn.danger:hover{background:var(--red)}
+input[type=range]{-webkit-appearance:none;width:200px;height:6px;border-radius:9px;background:linear-gradient(90deg,var(--pink) var(--p,50%),rgba(255,255,255,.12) var(--p,50%))}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 0 12px var(--pink);cursor:pointer}
+.rv{width:40px;text-align:right;font-variant-numeric:tabular-nums;color:var(--muted)}
+/* Mods */
+.mods{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:16px}
+.mod{position:relative;overflow:hidden;transition:transform .25s,box-shadow .25s}
+.mod:hover{transform:translateY(-4px);box-shadow:0 24px 70px rgba(255,45,149,.18)}
+.mod .cover{height:120px;margin:-18px -20px 14px;background:var(--grad);position:relative;display:grid;place-items:center;font-size:44px}
+.mod .cover::after{content:"";position:absolute;inset:0;background:linear-gradient(transparent,rgba(10,10,18,.85))}
+.mod h3{font-size:16px}
+.mod .meta{color:var(--muted);font-size:12px;margin:2px 0 10px}
+.mod p{color:#c9c9d8;font-size:13px;min-height:54px}
+.mod .acts{display:flex;gap:8px;margin-top:14px;align-items:center}
+.badge{font-size:11px;padding:3px 8px;border-radius:99px;background:rgba(34,197,94,.15);color:#4ade80;border:1px solid rgba(34,197,94,.3)}
+.badge.up{background:rgba(250,204,21,.12);color:#facc15;border-color:rgba(250,204,21,.3)}
+.empty{text-align:center;padding:50px;color:var(--muted)}
+/* Toast */
+#toasts{position:fixed;right:22px;bottom:22px;display:flex;flex-direction:column;gap:10px;z-index:9}
+.toast{min-width:260px;max-width:380px;padding:13px 16px;border-radius:14px;background:rgba(20,20,30,.92);border:1px solid var(--line);backdrop-filter:blur(14px);box-shadow:0 16px 40px rgba(0,0,0,.5);animation:tin .35s cubic-bezier(.2,1.2,.4,1);border-left:3px solid var(--pink)}
+.toast.err{border-left-color:var(--red)}
+.toast.ok{border-left-color:var(--green)}
+@keyframes tin{from{opacity:0;transform:translateX(40px)}}
+::-webkit-scrollbar{width:8px}::-webkit-scrollbar-thumb{background:rgba(255,255,255,.12);border-radius:9px}
+pre.env{max-height:330px;overflow:auto;font:12px Consolas,monospace;color:#c9c9d8;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<div class="bg"><div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div><div class="sun"></div><div class="grid"></div><canvas id="sparks"></canvas><div class="grain"></div></div>
+
+<div class="app">
+  <div class="titlebar" id="drag">
+    <div class="brand"><div class="logo"></div>SECRET AMERICAS <small>| Blacksi Port <span id="ver"></span></small></div>
+    <div class="win"><button onclick="call('minimize')">&#8211;</button><button class="x" onclick="call('close')">&#10005;</button></div>
+  </div>
+
+  <nav>
+    <a class="on" data-p="home"><svg viewBox="0 0 24 24"><path d="M3 11l9-8 9 8v10a1 1 0 0 1-1 1h-5v-7h-6v7H4a1 1 0 0 1-1-1z"/></svg>Inicio</a>
+    <a data-p="gfx"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 22h8M12 18v4"/></svg>Gráficos</a>
+    <a data-p="adv"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>Avanzado</a>
+    <a data-p="mods"><svg viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.7l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.7l7 4a2 2 0 0 0 2 0l7-4a2 2 0 0 0 1-1.7z"/><path d="M3.3 7L12 12l8.7-5M12 22V12"/></svg>Mods</a>
+    <a data-p="paths"><svg viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>Rutas</a>
+    <div class="spacer"></div>
+    <div class="hwcard"><span>CPU</span><b id="hwcpu">…</b><span>GPU</span><b id="hwgpu">…</b><span>RAM</span><b id="hwram">…</b></div>
+  </nav>
+
+  <main>
+    <!-- INICIO -->
+    <section class="page on" id="p-home">
+      <div class="hero">
+        <div class="card heroL">
+          <div class="tag"><span class="dot" id="dot"></span><span id="state">Listo para jugar</span></div>
+          <h1>Bienvenido a<br><span>Leonida.</span></h1>
+          <p class="sub" style="max-width:440px">Optimizado para NVIDIA RTX y Ryzen Zen 4. Elegí tu configuración y entrá directo a la ciudad.</p>
+          <button class="play" id="play"><svg viewBox="0 0 24 24"><path d="M7 4.5v15a1 1 0 0 0 1.5.9l12-7.5a1 1 0 0 0 0-1.8l-12-7.5A1 1 0 0 0 7 4.5z"/></svg><span>JUGAR</span></button>
+          <div class="quick" id="quick"></div>
+        </div>
+        <div class="card stats">
+          <div class="stat"><small>FPS</small><div id="sFps">--</div></div>
+          <div class="stat"><small>Frame</small><div id="sMs">--<i>ms</i></div></div>
+          <div class="stat"><small>FPS medio</small><div id="sAvg">--</div></div>
+          <div class="stat"><small>Draws</small><div id="sDraws">--</div></div>
+          <canvas class="spark" id="spark"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <!-- GRAFICOS -->
+    <section class="page" id="p-gfx">
+      <h2>Gráficos</h2><p class="sub">Calidad de imagen, reescalado y efectos.</p>
+      <div class="cards">
+        <div class="card">
+          <div class="row"><div><label>Perfil de consola</label><p>Series X dibuja más, Series S va más rápido.</p></div><div class="seg" data-k="Console" data-o="series-s:Series S,series-x:Series X"></div></div>
+          <div class="row"><div><label>1440p nativo</label><p>Solo con perfil Series X.</p></div><label class="sw"><input type="checkbox" data-k="Native1440p"><span></span></label></div>
+          <div class="row"><div><label>Reescalado DLSS</label><p>DLAA en Series S se usa como Calidad.</p></div><div class="seg" data-k="Upscaler" data-o="quality:Calidad,balanced:Equil.,performance:Rend.,ultraperformance:Ultra,dlaa:DLAA,off:Off"></div></div>
+          <div class="row"><div><label>Preset DLSS</label><p>K = Transformer (DLSS 4).</p></div><div class="seg" data-k="DlssPreset" data-o="k:K,j:J,e:E,default:Auto"></div></div>
+          <div class="row"><div><label>Frame Generation</label><p>3x y 4x solo en RTX 50.</p></div><div class="seg" data-k="FrameGen" data-o="off:Off,2x:2x,3x:3x,4x:4x"></div></div>
+        </div>
+        <div class="card">
+          <div class="row"><div><label>Filtro anisotrópico</label></div><div class="seg" data-k="Af" data-o="off:Off,4:4x,8:8x,16:16x"></div></div>
+          <div class="row"><div><label>Luz ambiente</label><p>1.0 = original del juego.</p></div><div style="display:flex;gap:10px;align-items:center"><input type="range" min="0.5" max="2" step="0.05" data-k="Ambient"><span class="rv" data-rv="Ambient"></span></div></div>
+          <div class="row"><div><label>Luz del aire</label></div><div style="display:flex;gap:10px;align-items:center"><input type="range" min="0.5" max="2.5" step="0.05" data-k="AmbientAir"><span class="rv" data-rv="AmbientAir"></span></div></div>
+          <div class="row"><div><label>Pantalla completa 1:1</label><p>F11 alterna en el juego.</p></div><label class="sw"><input type="checkbox" data-k="Fullscreen"><span></span></label></div>
+          <div class="row"><div><label>Sin tope de 30 FPS</label></div><label class="sw"><input type="checkbox" data-k="Uncapped"><span></span></label></div>
+          <div class="row"><div><label>Sin motion blur</label></div><label class="sw"><input type="checkbox" data-k="NoMotionBlur"><span></span></label></div>
+          <div class="row"><div><label>Sin aire borroso (heat haze)</label></div><label class="sw"><input type="checkbox" data-k="NoHeatHaze"><span></span></label></div>
+          <div class="row"><div><label>Sin manchas de noche</label><p>Saca el decal defrag.</p></div><label class="sw"><input type="checkbox" data-k="NoDecalDefrag"><span></span></label></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- AVANZADO -->
+    <section class="page" id="p-adv">
+      <h2>Avanzado</h2><p class="sub">"auto" elige según tus núcleos y tu RAM.</p>
+      <div class="cards">
+        <div class="card">
+          <div class="row"><div><label>Hilos de traducción</label><p>VICTORY_THIN_THREADS</p></div><input type="text" class="small" data-k="ThinThreads"></div>
+          <div class="row"><div><label>Hilos de refresco</label><p>VICTORY_WIDE_THREADS</p></div><input type="text" class="small" data-k="WideThreads"></div>
+          <div class="row"><div><label>Hilos de copia de vuelta</label><p>VICTORY_LAND_THREADS</p></div><input type="text" class="small" data-k="LandThreads"></div>
+          <div class="row"><div><label>Ventanas ReBAR (MB)</label><p>VICTORY_WINDOWS_BAR_MB</p></div><input type="text" class="small" data-k="BarMb"></div>
+          <div class="row"><div><label>Nivel de log</label></div><div class="seg" data-k="LogLevel" data-o="warn:Normal,info:Detallado,debug:Debug"></div></div>
+          <div class="row"><div><label>Teclado y mouse</label><p>bindings.ini junto al runtime.</p></div><label class="sw"><input type="checkbox" data-k="Mnk"><span></span></label></div>
+          <div class="row"><div><label>Enter automático</label><p>Pasa los menús hasta la ciudad.</p></div><label class="sw"><input type="checkbox" data-k="AutoEnter"><span></span></label></div>
+        </div>
+        <div class="card">
+          <label>Variables extra</label><p class="sub" style="margin:4px 0 10px">VICTORY_X=valor, una por línea. Ganan sobre todo lo demás.</p>
+          <textarea data-k="ExtraEnv" spellcheck="false" placeholder="VICTORY_CARD_STEPS=1"></textarea>
+          <div style="margin-top:12px;display:flex;gap:8px"><button class="btn" id="showEnv">Ver variables finales</button></div>
+          <pre class="env" id="envOut" style="margin-top:12px"></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- MODS -->
+    <section class="page" id="p-mods">
+      <div style="display:flex;justify-content:space-between;align-items:end"><div><h2>Librería de mods</h2><p class="sub">Mods oficiales de Blacksi Port. Se instalan en la carpeta del juego y los carga VIper.</p></div>
+      <div style="display:flex;gap:10px;align-items:center;margin-bottom:22px"><span style="color:var(--muted)">Cargar mods</span><label class="sw"><input type="checkbox" data-k="ModsEnabled"><span></span></label><button class="btn" id="refresh">Actualizar</button></div></div>
+      <div class="mods" id="modList"><div class="empty">Cargando…</div></div>
+    </section>
+
+    <!-- RUTAS -->
+    <section class="page" id="p-paths">
+      <h2>Rutas</h2><p class="sub">Dónde está cada cosa. Se guarda al lado del launcher (blacksi.json).</p>
+      <div class="card">
+        <div class="row"><div><label>Juego</label><p>game_scarlett_master.exe de tu dump.</p></div><div class="path"><input type="text" data-k="GameExe"><button class="btn" data-pick="GameExe">Elegir</button></div></div>
+        <div class="row"><div><label>Runtime</label><p>victory.exe de Blacksi Port.</p></div><div class="path"><input type="text" data-k="Runtime"><button class="btn" data-pick="Runtime">Elegir</button></div></div>
+        <div class="row"><div><label>Datos</label><p>Caché de shaders, logs y telemetría.</p></div><div class="path"><input type="text" data-k="DataRoot"><button class="btn" data-pick="DataRoot" data-folder>Elegir</button></div></div>
+        <div class="row"><div><label>Agility SDK</label><p>Opcional (Windows 10).</p></div><div class="path"><input type="text" data-k="AgilityDir"><button class="btn" data-pick="AgilityDir" data-folder>Elegir</button></div></div>
+        <div class="row"><div><label>Streamline / DLSS</label><p>Opcional.</p></div><div class="path"><input type="text" data-k="StreamlineDir"><button class="btn" data-pick="StreamlineDir" data-folder>Elegir</button></div></div>
+        <div class="row"><div><label>VIper</label><p>Necesario para cargar mods.</p></div><div class="path"><input type="text" data-k="ViperExe"><button class="btn" data-pick="ViperExe">Elegir</button></div></div>
+      </div>
+      <div style="margin-top:16px"><button class="btn pri" id="save">Guardar</button></div>
+    </section>
+  </main>
+</div>
+<div id="toasts"></div>
+
+<script>
+// ---- Puente con Rust ----
+let seq=0;const waiting={};
+function call(cmd,args={}){return new Promise((ok,err)=>{const id=++seq;waiting[id]={ok,err};window.ipc.postMessage(JSON.stringify({id,cmd,args}));if(["drag","minimize","close"].includes(cmd))ok();});}
+window.__reply=(id,good,data)=>{const w=waiting[id];if(!w)return;delete waiting[id];good?w.ok(data):w.err(data);};
+function toast(msg,kind=""){const t=document.createElement("div");t.className="toast "+kind;t.textContent=msg;toasts.appendChild(t);setTimeout(()=>{t.style.transition=".4s";t.style.opacity=0;t.style.transform="translateX(40px)";setTimeout(()=>t.remove(),400)},4200);}
+
+let cfg={},hw={};
+document.getElementById("drag").addEventListener("mousedown",e=>{if(!e.target.closest("button"))call("drag")});
+
+// ---- Navegacion ----
+document.querySelectorAll("nav a[data-p]").forEach(a=>a.onclick=()=>{
+  document.querySelectorAll("nav a").forEach(x=>x.classList.toggle("on",x===a));
+  document.querySelectorAll(".page").forEach(p=>p.classList.toggle("on",p.id==="p-"+a.dataset.p));
+  if(a.dataset.p==="mods")loadMods();
+});
+
+// ---- Enlazar controles a la config ----
+let saveT;function changed(){clearTimeout(saveT);saveT=setTimeout(()=>call("save",{config:cfg}).catch(()=>{}),500);quick();}
+function bind(){
+  document.querySelectorAll(".seg").forEach(s=>{
+    const k=s.dataset.k;s.innerHTML="";
+    s.dataset.o.split(",").forEach(p=>{const[v,l]=p.split(":");const b=document.createElement("button");b.textContent=l;b.classList.toggle("on",String(cfg[k])===v);
+      b.onclick=()=>{cfg[k]=v;s.querySelectorAll("button").forEach(x=>x.classList.toggle("on",x===b));changed();};s.appendChild(b);});
+  });
+  document.querySelectorAll("input[type=checkbox][data-k]").forEach(i=>{i.checked=!!cfg[i.dataset.k];i.onchange=()=>{cfg[i.dataset.k]=i.checked;changed();}});
+  document.querySelectorAll("input[type=text][data-k],textarea[data-k]").forEach(i=>{i.value=cfg[i.dataset.k]??"";i.oninput=()=>{cfg[i.dataset.k]=i.value;changed();}});
+  document.querySelectorAll("input[type=range][data-k]").forEach(i=>{const k=i.dataset.k,rv=document.querySelector(`[data-rv=${k}]`);
+    const paint=()=>{i.style.setProperty("--p",((i.value-i.min)/(i.max-i.min)*100)+"%");rv.textContent=(+i.value).toFixed(2);};
+    i.value=cfg[k];paint();i.oninput=()=>{cfg[k]=i.value;paint();changed();};});
+  document.querySelectorAll("[data-pick]").forEach(b=>b.onclick=async()=>{const k=b.dataset.pick;
+    const p=await call("pick",{folder:b.hasAttribute("data-folder"),label:k});if(p){cfg[k]=p;document.querySelector(`input[data-k=${k}]`).value=p;changed();}});
+}
+function quick(){
+  const up={quality:"Calidad",balanced:"Equilibrado",performance:"Rendimiento",ultraperformance:"Ultra rend.",dlaa:"DLAA",off:"Sin DLSS"}[cfg.Upscaler];
+  quickEl.innerHTML=[["Consola",cfg.Console==="series-x"?"Series X":"Series S"],["DLSS",up],["FG",cfg.FrameGen==="off"?"Off":cfg.FrameGen],["AF",cfg.Af==="off"?"Off":cfg.Af+"x"],["Mods",cfg.ModsEnabled&&cfg.ViperExe?"On":"Off"]]
+    .map(([a,b])=>`<span class="chip">${a} <b>${b}</b></span>`).join("");
+}
+const quickEl=document.getElementById("quick");
+
+// ---- Jugar ----
+document.getElementById("play").onclick=async()=>{
+  const b=document.getElementById("play");b.classList.add("busy");b.querySelector("span").textContent="INICIANDO…";
+  try{toast(await call("launch",{config:cfg}),"ok");fpsHist.length=0;}catch(e){toast(e,"err");}
+  setTimeout(()=>{b.classList.remove("busy");b.querySelector("span").textContent="JUGAR";},2500);
+};
+document.getElementById("save").onclick=()=>call("save",{config:cfg}).then(()=>toast("Configuración guardada","ok"));
+document.getElementById("showEnv").onclick=async()=>{const e=await call("env",{config:cfg});envOut.textContent=Object.entries(e).map(([k,v])=>k+"="+v).join("\n");};
+
+// ---- Mods ----
+async function loadMods(){
+  const box=document.getElementById("modList");box.innerHTML='<div class="empty">Cargando…</div>';
+  let r;try{r=await call("mods",{config:cfg});}catch(e){box.innerHTML=`<div class="empty">${e}</div>`;return;}
+  if(r.note)toast(r.note);
+  if(!r.mods.length){box.innerHTML='<div class="empty">Todavía no hay mods publicados. El primero va a ser el multijugador.</div>';return;}
+  box.innerHTML="";
+  r.mods.forEach(m=>{
+    const c=document.createElement("div");c.className="card mod";
+    const inst=m.installed,upd=inst&&inst!==m.version;
+    c.innerHTML=`<div class="cover">${m.icon||"🧩"}</div><h3></h3><div class="meta"></div><p></p>
+      <div class="acts"><button class="btn pri">${inst?(upd?"Actualizar":"Reinstalar"):"Instalar"}</button>${inst?'<button class="btn danger">Quitar</button>':""}
+      <span style="flex:1"></span>${inst?`<span class="badge ${upd?"up":""}">${upd?"v"+inst+" → v"+m.version:"Instalado"}</span>`:""}</div>`;
+    c.querySelector("h3").textContent=m.name;c.querySelector(".meta").textContent=`v${m.version} · ${m.author}${m.requires?" · requiere "+m.requires:""}`;c.querySelector("p").textContent=m.description;
+    c.querySelector(".btn.pri").onclick=async e=>{e.target.textContent="Instalando…";try{toast(await call("install",{config:cfg,mod:m}),"ok");}catch(x){toast(x,"err");}loadMods();};
+    const rm=c.querySelector(".btn.danger");if(rm)rm.onclick=async()=>{try{toast(await call("remove",{config:cfg,mod:m}),"ok");}catch(x){toast(x,"err");}loadMods();};
+    box.appendChild(c);
+  });
+}
+document.getElementById("refresh").onclick=loadMods;
+
+// ---- Telemetria en vivo ----
+const fpsHist=[];
+function drawSpark(){const c=document.getElementById("spark"),x=c.getContext("2d");c.width=c.clientWidth*2;c.height=c.clientHeight*2;x.clearRect(0,0,c.width,c.height);
+  if(fpsHist.length<2)return;const max=Math.max(30,...fpsHist)*1.15,w=c.width/(60-1);
+  const g=x.createLinearGradient(0,0,c.width,0);g.addColorStop(0,"#ff2d95");g.addColorStop(.6,"#8b5cf6");g.addColorStop(1,"#22d3ee");
+  x.beginPath();fpsHist.forEach((v,i)=>{const px=i*w,py=c.height-(v/max)*c.height;i?x.lineTo(px,py):x.moveTo(px,py)});
+  x.strokeStyle=g;x.lineWidth=4;x.shadowColor="#ff2d95";x.shadowBlur=16;x.stroke();
+  x.lineTo((fpsHist.length-1)*w,c.height);x.lineTo(0,c.height);x.closePath();const f=x.createLinearGradient(0,0,0,c.height);f.addColorStop(0,"rgba(255,45,149,.35)");f.addColorStop(1,"rgba(255,45,149,0)");x.fillStyle=f;x.shadowBlur=0;x.fill();}
+async function tick(){
+  try{const r=await call("telemetry",{config:cfg});
+    dot.classList.toggle("live",r.running);state.textContent=r.running?"Juego en marcha":"Listo para jugar";
+    const t=r.t;if(r.running&&t&&t.fps){sFps.textContent=(+t.fps).toFixed(1);sMs.innerHTML=(+t.ms).toFixed(1)+"<i>ms</i>";sDraws.textContent=(+t.draws).toLocaleString("es-AR");
+      if(t.draws>1000){fpsHist.push(+t.fps);if(fpsHist.length>60)fpsHist.shift();sAvg.textContent=(fpsHist.reduce((a,b)=>a+b,0)/fpsHist.length).toFixed(1);}drawSpark();}
+  }catch(e){}
+  setTimeout(tick,1000);
+}
+
+// ---- Chispas flotando ----
+(function(){const c=document.getElementById("sparks"),x=c.getContext("2d");let P=[];
+  function rs(){c.width=innerWidth;c.height=innerHeight;}addEventListener("resize",rs);rs();
+  for(let i=0;i<70;i++)P.push({x:Math.random()*c.width,y:Math.random()*c.height,r:Math.random()*1.8+.3,v:Math.random()*.35+.08,h:Math.random()<.5?330:190,a:Math.random()});
+  (function f(){x.clearRect(0,0,c.width,c.height);for(const p of P){p.y-=p.v;p.a+=.01;if(p.y<-5){p.y=c.height+5;p.x=Math.random()*c.width;}
+    x.beginPath();x.arc(p.x,p.y,p.r,0,7);x.fillStyle=`hsla(${p.h},95%,65%,${.35+.35*Math.sin(p.a)})`;x.shadowColor=`hsl(${p.h},95%,60%)`;x.shadowBlur=8;x.fill();}requestAnimationFrame(f);})();})();
+
+// ---- Arranque ----
+call("init").then(r=>{cfg=r.config;hw=r.hw;ver.textContent="v"+r.version;hwcpu.textContent=hw.cpu;hwgpu.textContent=hw.gpu;hwram.textContent=hw.ram+" GB";bind();quick();tick();
+  if(!cfg.GameExe||!cfg.Runtime){toast("Elegí el juego y el runtime en Rutas para empezar.");}});
+</script>
+</body>
+</html>

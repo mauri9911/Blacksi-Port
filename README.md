@@ -1,8 +1,18 @@
-# Secret Americas | Blacksi Port (`v2.2.1`)
+# Secret Americas | Blacksi Port (`v2.3.0`)
 
 Fork optimizado para **NVIDIA RTX** y **AMD Ryzen (Zen 4 / `znver4`)** basado en `foxhound` / `VIctory`, con DLSS 4 Transformer (`Preset K`), Frame Generation / Multi-FG (RTX 50), Paired Lanes (agua limpia en NVIDIA), Windows 10 Agility SDK y optimizaciones profundas de CPU/memoria.
 
 > **Este repositorio no contiene archivos, código ni assets del juego.** Necesitás tu propia copia legal.
+
+---
+
+## Novedades en `v2.3.0` (2026-12-01)
+
+- **Launcher nuevo (`Blacksi Port.exe`, código en `launcher-app/`):** app propia en Rust + WebView2, sin consola. Pestañas de Inicio (Jugar + FPS en vivo), Gráficos (perfil, DLSS, preset, Frame Gen, AF, luz ambiente, efectos), Avanzado (hilos, ReBAR, log, variables extra), Mods y Rutas. La configuración se guarda en `blacksi.json` al lado del exe.
+- **Librería de mods:** el launcher lee `mods/index.json` de este repo, instala los mods en `<carpeta del juego>\mods` (verificando SHA-256) y lanza con [VIper](https://github.com/viper-community/viper) cuando hay mods.
+- **Release con binarios:** `Blacksi Port.exe` + `victory.exe` (build v2.2, `znver4` Fat LTO).
+
+**Instalación:** descomprimí el zip en una carpeta en un disco con espacio, abrí `Blacksi Port.exe`, en **Rutas** elegí tu `game_scarlett_master.exe`, el `victory.exe` del zip y una carpeta de datos. DLSS necesita los DLL de NVIDIA Streamline (carpeta `bind` del SDK) en **Streamline / DLSS**; en Windows 10, el Agility SDK de Microsoft en **Agility SDK**.
 
 ---
 
