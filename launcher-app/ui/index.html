@@ -117,6 +117,10 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:18px;heigh
 .badge.up{background:rgba(250,204,21,.12);color:#facc15;border-color:rgba(250,204,21,.3)}
 .empty{text-align:center;padding:50px;color:var(--muted)}
 /* Toast */
+#pre,.pre{position:fixed;inset:0;z-index:8;display:none;align-items:center;justify-content:center;background:rgba(8,6,14,.82);backdrop-filter:blur(10px)}
+#pre.on,.pre.on{display:flex}#pre .box,.pre .box{width:460px;padding:30px;border-radius:20px;background:rgba(20,20,30,.95);border:1px solid var(--line);text-align:center}
+#pre h2{margin:0 0 6px}#pre p{opacity:.75;margin:0 0 18px;font-size:13px}#pre .bar{height:12px;border-radius:8px;background:#ffffff14;overflow:hidden}
+#pre .bar i{display:block;height:100%;width:0;background:var(--grad);transition:width .4s}#pre .pct{font-size:40px;font-weight:800;margin:14px 0 4px}
 #toasts{position:fixed;right:22px;bottom:22px;display:flex;flex-direction:column;gap:10px;z-index:9}
 .toast{min-width:260px;max-width:380px;padding:13px 16px;border-radius:14px;background:rgba(20,20,30,.92);border:1px solid var(--line);backdrop-filter:blur(14px);box-shadow:0 16px 40px rgba(0,0,0,.5);animation:tin .35s cubic-bezier(.2,1.2,.4,1);border-left:3px solid var(--pink)}
 .toast.err{border-left-color:var(--red)}
@@ -206,7 +210,7 @@ pre.env{max-height:330px;overflow:auto;font:12px Consolas,monospace;color:#c9c9d
         <div class="card">
           <label>Variables extra</label><p class="sub" style="margin:4px 0 10px">VICTORY_X=valor, una por línea. Ganan sobre todo lo demás.</p>
           <textarea data-k="ExtraEnv" spellcheck="false" placeholder="VICTORY_CARD_STEPS=1"></textarea>
-          <div style="margin-top:12px;display:flex;gap:8px"><button class="btn" id="showEnv">Ver variables finales</button></div>
+          <div style="margin-top:12px;display:flex;gap:8px"><button class="btn" id="sendReport" type="button">Enviar reporte</button> <button class="btn" id="showEnv">Ver variables finales</button></div>
           <pre class="env" id="envOut" style="margin-top:12px"></pre>
         </div>
       </div>
@@ -240,6 +244,8 @@ pre.env{max-height:330px;overflow:auto;font:12px Consolas,monospace;color:#c9c9d
     </section>
   </main>
 </div>
+<div id="pre"><div class="box"><h2>Precarga de shaders</h2><p>Primera vez con esta versión: se traducen los shaders y se preparan las pipelines para que el juego no se trabe. Tarda unos minutos y se hace una sola vez.</p><div class="pct" id="prePct">0%</div><div style="opacity:.8;margin-bottom:12px" id="preStage">Empezando…</div><div class="bar"><i id="preBar"></i></div></div></div>
+<div id="rep" class="pre"><div class="box" style="width:620px;text-align:left"><h2 id="repH">Reporte anónimo</h2><p>Se abre un issue en GitHub con esto (sin tu usuario, rutas personales ni IPs). Lo revisás y lo mandás vos; sirve para optimizar el port para tu PC.</p><pre id="repBody" style="max-height:300px;overflow:auto;font-size:11px;background:#0006;padding:10px;border-radius:10px;white-space:pre-wrap"></pre><div style="display:flex;gap:10px;justify-content:flex-end;margin-top:14px"><button class="btn" id="repNo">No, gracias</button><button class="btn pri" id="repYes">Enviar reporte</button></div></div></div>
 <div id="toasts"></div>
 
 <script>
@@ -282,10 +288,25 @@ function quick(){
 }
 const quickEl=document.getElementById("quick");
 
+// ---- Reportes ----
+let repData=null;
+function showReport(r,h){repData=r;repH.textContent=h;repBody.textContent=r.title+"
+
+"+r.body;rep.classList.add("on");}
+repNo.onclick=()=>{rep.classList.remove("on");call("report_skip",{config:cfg});};
+repYes.onclick=async()=>{rep.classList.remove("on");try{toast(await call("report_send",{config:cfg,title:repData.title,body:repData.body}),"ok");}catch(e){toast(e,"err");}};
+document.getElementById("sendReport")&&(sendReport.onclick=async()=>showReport(await call("report",{config:cfg}),"Reporte anónimo"));
+
 // ---- Jugar ----
 document.getElementById("play").onclick=async()=>{
   const b=document.getElementById("play");b.classList.add("busy");b.querySelector("span").textContent="INICIANDO…";
-  try{toast(await call("launch",{config:cfg}),"ok");fpsHist.length=0;}catch(e){toast(e,"err");}
+  try{
+    if(await call("precache_needed",{config:cfg})){
+      pre.classList.add("on");
+      window.__precache=(st,p)=>{preStage.textContent=st;prePct.textContent=p+"%";preBar.style.width=p+"%";};
+      try{toast(await call("precache",{config:cfg}),"ok");}finally{pre.classList.remove("on");}
+    }
+    toast(await call("launch",{config:cfg}),"ok");fpsHist.length=0;}catch(e){toast(e,"err");}
   setTimeout(()=>{b.classList.remove("busy");b.querySelector("span").textContent="JUGAR";},2500);
 };
 document.getElementById("save").onclick=()=>call("save",{config:cfg}).then(()=>toast("Configuración guardada","ok"));
@@ -307,7 +328,7 @@ async function loadMods(){
       <div class="acts"><button class="btn pri">${inst?(upd?"Actualizar":"Reinstalar"):"Instalar"}</button>${inst?'<button class="btn danger">Quitar</button>':""}
       <span style="flex:1"></span>${inst?`<span class="badge ${upd?"up":""}">${upd?"v"+inst+" → v"+m.version:"Instalado"}</span>`:""}</div>`;
     c.querySelector("h3").textContent=m.name;c.querySelector(".meta").textContent=`v${m.version} · ${m.author}${m.requires?" · requiere "+m.requires:""}`;c.querySelector("p").textContent=m.description;
-    c.querySelector(".btn.pri").onclick=async e=>{e.target.textContent="Instalando…";try{toast(await call("install",{config:cfg,mod:m}),"ok");}catch(x){toast(x,"err");}loadMods();};
+    c.querySelector(".btn.pri").onclick=async e=>{e.target.textContent="Instalando…";try{toast(await call("install",{config:cfg,mod:m}),"ok");if(m.kind==="viper"){const r=await call("init");cfg=r.config;bind();}}catch(x){toast(x,"err");}loadMods();};
     const rm=c.querySelector(".btn.danger");if(rm)rm.onclick=async()=>{try{toast(await call("remove",{config:cfg,mod:m}),"ok");}catch(x){toast(x,"err");}loadMods();};
     box.appendChild(c);
   });
@@ -341,6 +362,8 @@ async function tick(){
 // ---- Arranque ----
 call("init").then(r=>{cfg=r.config;hw=r.hw;ver.textContent="v"+r.version;hwcpu.textContent=hw.cpu;hwgpu.textContent=hw.gpu;hwram.textContent=hw.ram+" GB";bind();quick();tick();
   if(!cfg.GameExe||!cfg.Runtime){toast("Elegí el juego y el runtime en Rutas para empezar.");}
+  call("precache_needed",{config:cfg}).then(n=>{if(n)toast("Primera vez con esta versión: al darle JUGAR se precargan los shaders y pipelines (unos minutos, una sola vez) para que el juego no se trabe.");});
+  call("report",{config:cfg}).then(r=>{if(r.crashes>0)showReport(r,"El juego se cerró con un error");});
   call("verify",{config:cfg}).then(v=>{
     if(v.launcher_ok&&v.victory_ok){toast("Archivos al día con GitHub ("+v.release+")","ok");return;}
     const what=[!v.launcher_ok&&"launcher (hay v"+v.launcher_remote+")",!v.victory_ok&&"victory.exe"].filter(Boolean).join(" y ");

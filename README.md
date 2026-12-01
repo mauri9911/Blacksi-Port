@@ -6,6 +6,12 @@ Fork optimizado para **NVIDIA RTX** y **AMD Ryzen (Zen 4 / `znver4`)** basado en
 
 ---
 
+## Novedades en `v2.4.0` (2026-12-01)
+- **Galería de mods en el launcher:** VIper (el cargador), **Blacksi Trainer** (menú en español con F4) y **Blacksi MP 0.1.2** se instalan con un clic. Con mods, VIper arma una copia del juego (`<juego>.viper`) con los mods adentro, y esa copia corre sobre nuestro `victory.exe` (con DLSS: `VICTORY_VIPER_COPY=1`).
+- **Precarga de shaders y pipelines:** la primera vez con cada `victory.exe`, el launcher traduce los shaders del juego y prepara las pipelines conocidas, mostrando el %, para que el juego no se trabe (unos 8 minutos en una RTX 5060 Ti con un Ryzen 5 7500X3D).
+- **Reporte anónimo de crashes:** después de un crash, el launcher ofrece abrir un issue con la PC, la configuración y el error, sin usuario, rutas personales ni IPs.
+- Arreglados los acentos rotos en los mensajes del launcher de la v2.3.1.
+
 ## Novedades en `v2.3.1` (2026-12-01)
 - **Crash en la pantalla de carga resuelto:** si Windows no tiene ninguna salida de audio (por ejemplo, el audio sale solo por el monitor HDMI y el monitor se apagó), el juego nunca vacía su cola de audio y frena a los ~15-30 s (`+0x4dcbc9d`, Marvisak/VIctory#222). El launcher ahora lo detecta antes de lanzar y te avisa.
 - **`VICTORY_WIDE_FIRST`** (portado de VIcky): las tareas del hilo de submit pasan primero en la cola de los hilos de ayuda. +0.38 fps medido (20.93 contra 20.55, una corrida de cada uno). El launcher lo activa por defecto.

@@ -1,4 +1,4 @@
-﻿// Secret Americas | Blacksi Port - launcher: una ventana propia (WebView2) sin consola.
+// Secret Americas | Blacksi Port - launcher: una ventana propia (WebView2) sin consola.
 #![windows_subsystem = "windows"]
 
 use serde_json::{json, Map, Value};
@@ -72,7 +72,7 @@ fn b(c: &Value, k: &str) -> bool {
 fn hardware() -> Value {
     let script = "$c=Get-CimInstance Win32_Processor|Select -First 1;$v=Get-CimInstance Win32_VideoController;$g=($v|?{$_.Name -match 'NVIDIA'}|Select -First 1);if(-not $g){$g=($v|?{$_.Name -match 'Radeon RX|Arc'}|Select -First 1)};if(-not $g){$g=$v|Select -First 1};\
         $r=[math]::Round(((Get-CimInstance Win32_PhysicalMemory|Measure Capacity -Sum).Sum/1GB),0);\
-        @{cpu=$c.Name.Trim();cores=[int]$c.NumberOfCores;gpu=$(if($g){$g.Name.Trim()}else{'N/D'});ram=$r}|ConvertTo-Json -Compress";
+        @{cpu=$c.Name.Trim();cores=[int]$c.NumberOfCores;gpu=$(if($g){$g.Name.Trim()}else{'N/D'});ram=$r;drv=$(if($g){$g.DriverVersion}else{''});os=((Get-CimInstance Win32_OperatingSystem)|%{$_.Caption+' '+$_.BuildNumber})}|ConvertTo-Json -Compress";
     Command::new("powershell")
         .args(["-NoProfile", "-Command", script])
         .creation_flags(NO_WINDOW)
@@ -201,15 +201,15 @@ fn launch(c: &Value, hw: &Value) -> Result<String, String> {
     let game = s(c, "GameExe");
     let runtime = s(c, "Runtime");
     if !Path::new(&game).exists() {
-        return Err("ElegÃ­ el ejecutable del juego.".into());
+        return Err("Elegí el ejecutable del juego.".into());
     }
     if !Path::new(&runtime).exists() {
-        return Err("ElegÃ­ el victory.exe del port.".into());
+        return Err("Elegí el victory.exe del port.".into());
     }
-    // Sin salida de audio el juego nunca vacÃ­a su cola de audio y frena en la carga (assert en
+    // Sin salida de audio el juego nunca vacía su cola de audio y frena en la carga (assert en
     // +0x4dcbc9d, Marvisak/VIctory#222): pasa con el audio solo por HDMI y el monitor apagado.
     if !has_audio_output() {
-        return Err("No hay ninguna salida de audio activa (Â¿monitor HDMI apagado?). Sin audio el juego crashea en la carga: prendÃ© el monitor o conectÃ¡ auriculares/parlantes.".into());
+        return Err("No hay ninguna salida de audio activa (¿monitor HDMI apagado?). Sin audio el juego crashea en la carga: prendé el monitor o conectá auriculares/parlantes.".into());
     }
     let root = PathBuf::from(s(c, "DataRoot"));
     for d in ["cache_fox", "data_fox", "state_fox"] {
@@ -219,15 +219,22 @@ fn launch(c: &Value, hw: &Value) -> Result<String, String> {
     let log = std::fs::File::create(root.join("ultima_corrida_fox.log")).map_err(|e| e.to_string())?;
     let viper = s(c, "ViperExe");
     let with_mods = b(c, "ModsEnabled") && !viper.is_empty() && Path::new(&viper).exists();
-    let mut cmd = if with_mods {
-        let mut v = Command::new(&viper);
-        v.args([game.as_str(), "--runtime", runtime.as_str()]);
-        v
+    // Con mods: viper-mods arma <juego>.viper con todo lo de <juego>\mods y se corre esa copia.
+    let target = if with_mods {
+        let out = Command::new(&viper).arg(&game).creation_flags(NO_WINDOW).output().map_err(|e| format!("VIper no arrancó: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("VIper no pudo cargar los mods: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
     } else {
-        let mut v = Command::new(&runtime);
-        v.args(["run", game.as_str(), "--console", s(c, "Console").as_str(), "--execute"]);
-        v
+        game.clone()
     };
+    let mut cmd = Command::new(&runtime);
+    cmd.args(["run", target.as_str(), "--console", s(c, "Console").as_str(), "--execute"]);
+    if with_mods {
+        // La copia de VIper tiene otro hash: así el port igual le aplica los parches de DLSS/1440p.
+        cmd.env("VICTORY_VIPER_COPY", "1");
+    }
     cmd.current_dir(Path::new(&game).parent().unwrap_or(Path::new(".")));
     for (k, _) in std::env::vars() {
         if k.starts_with("VICTORY_") {
@@ -238,12 +245,12 @@ fn launch(c: &Value, hw: &Value) -> Result<String, String> {
         cmd.env(k, v.as_str().unwrap_or_default());
     }
     cmd.stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?)).stderr(Stdio::from(log)).creation_flags(NO_WINDOW);
-    cmd.spawn().map_err(|e| format!("No arrancÃ³: {e}"))?;
+    cmd.spawn().map_err(|e| format!("No arrancó: {e}"))?;
     Ok(if with_mods { "Lanzado con mods (VIper)".into() } else { "Lanzado".into() })
 }
 
 /// Si Windows tiene al menos una salida de audio presente (endpoints de render `{0.0.0...}`).
-/// Si la consulta falla, se asume que sÃ­, para no bloquear el lanzamiento por un error propio.
+/// Si la consulta falla, se asume que sí, para no bloquear el lanzamiento por un error propio.
 fn has_audio_output() -> bool {
     let out = Command::new("powershell")
         .args(["-NoProfile", "-Command", "@(Get-PnpDevice -Class AudioEndpoint -PresentOnly -Status OK -ErrorAction SilentlyContinue | ? { $_.InstanceId -like '*{0.0.0.00000000}*' }).Count"])
@@ -273,6 +280,152 @@ fn verify(c: &Value) -> Result<Value, String> {
     }))
 }
 
+/// La marca de precarga: el SHA-256 del victory.exe con el que se hizo (otro exe = otra traducción).
+fn precache_mark(c: &Value) -> (PathBuf, String) {
+    use sha2::{Digest, Sha256};
+    let sha = std::fs::read(s(c, "Runtime")).map(|b| Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect()).unwrap_or_default();
+    (PathBuf::from(s(c, "DataRoot")).join("state_fox").join("precarga.txt"), sha)
+}
+
+fn precache_needed(c: &Value) -> bool {
+    let (mark, sha) = precache_mark(c);
+    std::fs::read_to_string(mark).map_or(true, |m| m.trim() != sha)
+}
+
+/// Precarga: traduce todos los shaders del juego (`victory shaders`) y arma de antemano las
+/// pipelines que ya se usaron (`victory warm --used`), avisando el % a la ventana.
+fn precache(c: &Value, hw: &Value, show: &dyn Fn(&str, u32)) -> Result<String, String> {
+    use std::io::BufRead;
+    let runtime = s(c, "Runtime");
+    let game = s(c, "GameExe");
+    let game_dir = Path::new(&game).parent().ok_or("Elegí el ejecutable del juego.")?.to_path_buf();
+    let env = port_env(c, hw);
+    let stages: [(&str, Vec<String>); 2] = [
+        ("Traduciendo shaders", vec!["shaders".into(), game_dir.to_string_lossy().into()]),
+        ("Preparando pipelines", vec!["warm".into(), "--used".into()]),
+    ];
+    for (i, (name, args)) in stages.iter().enumerate() {
+        show(name, 0);
+        let mut cmd = Command::new(&runtime);
+        cmd.args(args).current_dir(&game_dir).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(NO_WINDOW);
+        for (k, v) in &env {
+            cmd.env(k, v.as_str().unwrap_or_default());
+        }
+        let mut child = cmd.spawn().map_err(|e| format!("No arrancó la precarga: {e}"))?;
+        for line in std::io::BufReader::new(child.stdout.take().ok_or("sin salida")?).lines().map_while(Result::ok) {
+            // "progress 37%" (shaders) o "1000 of 8357, 50 s" (pipelines).
+            let pct = if let Some(p) = line.strip_prefix("progress ").and_then(|p| p.trim_end_matches('%').parse::<u32>().ok()) {
+                Some(p)
+            } else {
+                line.split_once(" of ").and_then(|(a, b)| Some((a.trim().parse::<f64>().ok()?, b.split(',').next()?.trim().parse::<f64>().ok()?)))
+                    .map(|(a, b)| (a * 100.0 / b.max(1.0)) as u32)
+            };
+            if let Some(p) = pct {
+                show(name, p.min(100));
+            }
+        }
+        let ok = child.wait().map(|st| st.success()).unwrap_or(false);
+        // Sin pipelines anotadas (primera vez de todas) warm no tiene nada que hacer: no es un error.
+        if !ok && i == 0 {
+            return Err("La traducción de shaders falló; mirá el log.".into());
+        }
+        show(name, 100);
+    }
+    let (mark, sha) = precache_mark(c);
+    std::fs::write(mark, sha).map_err(|e| e.to_string())?;
+    Ok("Precarga lista".into())
+}
+
+/// Saca de un texto lo que identifica a la persona: la carpeta de usuario, su nombre y las IPs.
+fn anonymize(t: &str) -> String {
+    let mut t = t.to_string();
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        t = t.replace(&home, "%USERPROFILE%");
+    }
+    if let Ok(user) = std::env::var("USERNAME").map(|u| u.trim().to_string()) {
+        if user.len() > 2 {
+            t = t.replace(&user, "<usuario>");
+        }
+    }
+    // IPv4 a mano: cualquier a.b.c.d de números va como <ip>.
+    let mut out = String::with_capacity(t.len());
+    for word in t.split_inclusive(|c: char| !(c.is_ascii_digit() || c == '.')) {
+        let core = word.trim_end_matches(|c: char| !(c.is_ascii_digit() || c == '.'));
+        let parts: Vec<_> = core.split('.').collect();
+        if parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.len() <= 3 && p.parse::<u8>().is_ok()) {
+            out.push_str("<ip>");
+            out.push_str(&word[core.len()..]);
+        } else {
+            out.push_str(word);
+        }
+    }
+    out
+}
+
+/// Los crashes nuevos de crashes.log (posteriores al último reporte visto) y la hora del último.
+fn new_crashes(c: &Value) -> (Vec<String>, u64) {
+    let root = PathBuf::from(s(c, "DataRoot"));
+    let seen: u64 = std::fs::read_to_string(root.join("state_fox").join("reporte_visto.txt")).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+    let log = std::fs::read_to_string(root.join("data_fox").join("7952987A").join("crashes.log")).unwrap_or_default();
+    let lines: Vec<&str> = log.lines().collect();
+    let (mut found, mut last) = (Vec::new(), seen);
+    for (i, l) in lines.iter().enumerate() {
+        if let Some(t) = l.strip_prefix("unix time ").and_then(|r| r.split(',').next()).and_then(|n| n.trim().parse::<u64>().ok()) {
+            if t > seen {
+                last = last.max(t);
+                found.push(lines[i..lines.len().min(i + 8)].join("\n"));
+            }
+        }
+    }
+    // Los últimos 5 alcanzan (la primera vez puede haber decenas viejos).
+    let skip = found.len().saturating_sub(5);
+    (found.split_off(skip), last)
+}
+
+fn mark_reported(c: &Value) {
+    let (_, last) = new_crashes(c);
+    let _ = std::fs::write(PathBuf::from(s(c, "DataRoot")).join("state_fox").join("reporte_visto.txt"), last.to_string());
+}
+
+/// Un reporte anónimo para un issue de GitHub: PC, configuración, fps y los crashes/errores nuevos.
+fn report(c: &Value, hw: &Value) -> Value {
+    let (crashes, _) = new_crashes(c);
+    let root = PathBuf::from(s(c, "DataRoot"));
+    let tele = std::fs::read_to_string(root.join("state_fox").join("telemetry.json")).unwrap_or_default();
+    let log = std::fs::read_to_string(root.join("ultima_corrida_fox.log")).unwrap_or_default();
+    let mut warns: Vec<String> = Vec::new();
+    for l in log.lines().filter(|l| l.contains("ERROR") || l.contains("exception") || l.contains("WARN")) {
+        // Sin colores ANSI ni hora, así las repetidas se juntan.
+        let clean: String = l.split('\u{1b}').map(|p| p.split_once('m').map_or(p, |x| x.1)).collect();
+        let clean: String = clean.split_once("Z ").map_or(clean.as_str(), |x| x.1).trim().chars().take(220).collect();
+        if !warns.contains(&clean) {
+            warns.push(clean);
+        }
+    }
+    let warns: Vec<_> = warns.into_iter().rev().take(25).collect();
+    let keys = ["Console", "Upscaler", "DlssPreset", "FrameGen", "Uncapped", "Native1440p", "Fullscreen", "WideThreads", "LandThreads", "ThinThreads", "ModsEnabled"];
+    let cfg: Vec<String> = keys.iter().map(|k| format!("{k}={}", c[*k])).collect();
+    let (_, sha) = precache_mark(c);
+    let st = |v: &Value| v.as_str().unwrap_or("?").to_string();
+    let body = format!(
+        "**PC**\n- CPU: {} ({} núcleos)\n- GPU: {} (driver {})\n- RAM: {} GB\n- {}\n\n**Blacksi Port**\n- launcher {VERSION}, victory.exe `{}`\n- {}\n- última telemetría: `{}`\n\n**Crashes nuevos ({})**\n```\n{}\n```\n\n**Avisos y errores de la última corrida**\n```\n{}\n```\n",
+        st(&hw["cpu"]), hw["cores"], st(&hw["gpu"]), st(&hw["drv"]), hw["ram"], st(&hw["os"]),
+        sha.get(..12).unwrap_or(""), cfg.join(", "), tele.trim(), crashes.len(), crashes.join("\n\n"), warns.join("\n")
+    );
+    let title = format!("[reporte] {} · {}{}", st(&hw["gpu"]), st(&hw["cpu"]), if crashes.is_empty() { "" } else { " · crash" });
+    json!({"title": anonymize(&title), "body": anonymize(&body), "crashes": crashes.len()})
+}
+
+/// Abre el issue ya completo en el navegador: la persona lo revisa y lo manda con su cuenta.
+fn report_send(c: &Value, title: &str, body: &str) -> Result<Value, String> {
+    mark_reported(c);
+    let enc = |t: &str| t.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+    // Las URLs largas se cortan: el cuerpo va hasta ~6000 caracteres.
+    let body: String = body.chars().take(6000).collect();
+    let url = format!("https://github.com/mauri9911/Blacksi-Port/issues/new?title={}&body={}", enc(title), enc(&body));
+    Command::new("explorer").arg(url).spawn().map(|_| json!("Abriendo el reporte en el navegador")).map_err(|e| e.to_string())
+}
+
 fn mods_dir(c: &Value) -> Option<PathBuf> {
     let g = s(c, "GameExe");
     Path::new(&g).parent().filter(|_| !g.is_empty()).map(|p| p.join("mods"))
@@ -289,7 +442,7 @@ fn mod_list(c: &Value) -> Value {
         Err(e) => {
             let local = here().join("mods").join("index.json");
             let v = std::fs::read(&local).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(json!({"mods": []}));
-            (v, json!(format!("Sin conexiÃ³n al Ã­ndice ({e}); lista local.")))
+            (v, json!(format!("Sin conexión al índice ({e}); lista local.")))
         }
     };
     let dir = mods_dir(c);
@@ -300,7 +453,8 @@ fn mod_list(c: &Value) -> Value {
         .into_iter()
         .map(|mut m| {
             let id = m["id"].as_str().unwrap_or("").to_string();
-            let installed = dir
+            let d = if m["kind"].as_str() == Some("viper") { Some(here().join("viper")) } else { dir.clone() };
+            let installed = d
                 .as_ref()
                 .and_then(|d| std::fs::read(d.join(format!("{id}.blacksi.json"))).ok())
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
@@ -315,7 +469,9 @@ fn mod_list(c: &Value) -> Value {
 
 fn mod_install(c: &Value, m: &Value) -> Result<String, String> {
     use sha2::{Digest, Sha256};
-    let dir = mods_dir(c).ok_or("ElegÃ­ primero el ejecutable del juego.")?;
+    // VIper (el cargador de mods) se instala al lado del launcher; los mods, en <juego>\mods.
+    let tool = m["kind"].as_str() == Some("viper");
+    let dir = if tool { here().join("viper") } else { mods_dir(c).ok_or("Elegí primero el ejecutable del juego.")? };
     let url = m["url"].as_str().unwrap_or("");
     if !url.starts_with(MOD_URL_PREFIX) {
         return Err("La URL del mod no es del repo de Blacksi Port.".into());
@@ -338,11 +494,19 @@ fn mod_install(c: &Value, m: &Value) -> Result<String, String> {
     }
     let id = m["id"].as_str().unwrap_or("mod");
     std::fs::write(dir.join(format!("{id}.blacksi.json")), m.to_string()).map_err(|e| e.to_string())?;
+    if tool {
+        // El launcher pasa a lanzar con mods a través de este VIper (la UI guarda la ruta).
+        let exe = dir.join("viper-mods.exe");
+        let mut cfg = load_config();
+        cfg["ViperExe"] = json!(exe.to_string_lossy());
+        cfg["ModsEnabled"] = json!(true);
+        let _ = std::fs::write(config_path(), serde_json::to_string_pretty(&cfg).unwrap_or_default());
+    }
     Ok(format!("{} instalado", m["name"].as_str().unwrap_or(id)))
 }
 
 fn mod_remove(c: &Value, m: &Value) -> Result<String, String> {
-    let dir = mods_dir(c).ok_or("Sin carpeta del juego.")?;
+    let dir = if m["kind"].as_str() == Some("viper") { here().join("viper") } else { mods_dir(c).ok_or("Sin carpeta del juego.")? };
     for f in m["files"].as_array().cloned().unwrap_or_default() {
         if let Some(name) = f.as_str().filter(|n| !n.contains("..") && !n.contains(['/', '\\'])) {
             let _ = std::fs::remove_file(dir.join(name));
@@ -468,6 +632,20 @@ fn handle(msg: &str, hw: &Value, proxy: &EventLoopProxy<UserEvent>) {
             }
             "ips" => Ok(json!(local_ips())),
             "verify" => verify(c),
+            "report" => Ok(report(c, &hw)),
+            "report_send" => report_send(c, args["title"].as_str().unwrap_or("reporte"), args["body"].as_str().unwrap_or("")),
+            "report_skip" => {
+                mark_reported(c);
+                Ok(json!("ok"))
+            }
+            "precache_needed" => Ok(json!(precache_needed(c))),
+            "precache" => {
+                let px = proxy.clone();
+                let show = move |stage: &str, pct: u32| {
+                    let _ = px.send_event(UserEvent::Reply(format!("window.__precache&&window.__precache({},{pct})", json!(stage))));
+                };
+                precache(c, &hw, &show).map(Value::String)
+            }
             "pick" => {
                 let d = rfd::FileDialog::new();
                 let picked = if args["folder"].as_bool().unwrap_or(false) {
@@ -502,6 +680,23 @@ fn handle(msg: &str, hw: &Value, proxy: &EventLoopProxy<UserEvent>) {
 
 fn main() {
     // `--launch`: arranca el juego con blacksi.json sin abrir la ventana (mediciones, accesos directos).
+    // `--report`: muestra el reporte anónimo que se mandaría (para revisarlo).
+    if std::env::args().any(|a| a == "--report") {
+        let r = report(&load_config(), &hardware());
+        let _ = std::fs::write(config_path().with_file_name("reporte.txt"), format!("{}
+
+{}", r["title"].as_str().unwrap_or(""), r["body"].as_str().unwrap_or("")));
+        return;
+    }
+    // `--precache`: la precarga sin ventana, con el % por consola.
+    if std::env::args().any(|a| a == "--precache") {
+        let c = load_config();
+        let r = precache(&c, &hardware(), &|st: &str, p: u32| {
+            let _ = std::fs::write(config_path().with_file_name("precarga_progreso.txt"), format!("{st} {p}%"));
+        });
+        let _ = std::fs::write(config_path().with_file_name("precarga_progreso.txt"), format!("{r:?}"));
+        return;
+    }
     if std::env::args().any(|a| a == "--launch") {
         let c = load_config();
         if let Err(e) = launch(&c, &hardware()) {

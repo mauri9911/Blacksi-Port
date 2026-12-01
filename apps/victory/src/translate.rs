@@ -404,10 +404,21 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
+    // `progress N%` lines (by bytes of the files read) for launchers that show how far it is.
+    let files = |root: &PathBuf| {
+        walkdir::WalkDir::new(root)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file() && e.metadata().map_or(0, |m| m.len()) <= MAX_FILE)
+    };
+    let total: u64 = paths.iter().flat_map(files).map(|e| e.metadata().map_or(0, |m| m.len())).sum::<u64>().max(1);
+    let (mut read, mut shown) = (0u64, u64::MAX);
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
-                continue;
+        for entry in files(root) {
+            read += entry.metadata().map_or(0, |m| m.len());
+            if read * 100 / total != shown {
+                shown = read * 100 / total;
+                println!("progress {shown}%");
             }
             let Ok(data) = std::fs::read(entry.path()) else {
                 continue;

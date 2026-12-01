@@ -75,6 +75,10 @@ fn register(m: &mut Mod) {
 fn tick(g: &Game, st: &mut State) -> Result<()> {
     let me = g.player()?;
     let p = me.position()?;
+    // En el menú y la carga el jugador está en el origen: no hay mundo donde poner al otro.
+    if p.x.abs() < 50.0 && p.y.abs() < 50.0 {
+        return Ok(());
+    }
     st.seq += 1;
     g.write_mod_file("me.txt", format!("{} {} {} {} {}", st.seq, p.x, p.y, p.z, me.heading()?).as_bytes())?;
 

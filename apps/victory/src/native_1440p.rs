@@ -32,11 +32,18 @@ const SCANOUT_RESERVATION: u32 = 0x0247_ad4a;
 const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
 const UI_VIEWPORT_LOAD: u32 = 0x0580_48d4;
 
+/// The retail build, or (`VICTORY_VIPER_COPY=1`, set by launchers that run VIper's `<game>.viper`)
+/// a copy of it with VIper's mods linked in: VIper adds a section and one 7-byte hook elsewhere, and
+/// every site patched here is still checked for its stock bytes before anything is written.
+fn retail(image: &PreparedImage) -> bool {
+    image.original_hash.to_hex().as_str() == RETAIL_BUILD || std::env::var_os("VICTORY_VIPER_COPY").is_some_and(|v| v == "1")
+}
+
 /// Patches `image` for a 2560x1440 output; the scene is drawn at 2560x1440,
 /// or at 1920x1080 with `render_1080p`. Returns the scene's size.
 pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(u32, u32)> {
     ensure!(
-        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        retail(image),
         "1440p output is only known for the retail build {RETAIL_BUILD}"
     );
 
@@ -116,7 +123,7 @@ const UPSCALER_SCALE: u32 = 0x0615_d95c;
 /// with the 1440p one.
 pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode) -> Result<()> {
     ensure!(
-        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        retail(image),
         "the upscaler path is only known for the retail build {RETAIL_BUILD}"
     );
     ensure!(same(&field::<8>(image, RENDERER_SELECTION)?[..], STOCK_RENDERER_SELECTION), "unexpected renderer selection");

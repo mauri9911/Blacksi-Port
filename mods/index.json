@@ -1,15 +1,45 @@
 {
   "mods": [
     {
+      "id": "viper",
+      "kind": "viper",
+      "name": "VIper — cargador de mods",
+      "version": "0.1.7",
+      "author": "viper-community",
+      "icon": "🐍",
+      "description": "Necesario para todos los mods. Se instala al lado del launcher y queda configurado solo: después de instalarlo, el juego arranca con los mods de esta galería.",
+      "url": "https://github.com/mauri9911/Blacksi-Port/releases/download/mod-viper-0.1.7/viper-0.1.7.zip",
+      "sha256": "12f53f832b4ecfd3be238cdd56723e62d2839b09a21fceb144605476159ed429",
+      "files": [
+        "viper-mods.exe",
+        "LICENSE.txt",
+        "LEEME-VIper.txt"
+      ]
+    },
+    {
+      "id": "blacksi-trainer",
+      "name": "Blacksi Trainer",
+      "version": "0.1.0",
+      "author": "Blacksi (basado en el trainer de VIper)",
+      "icon": "🎮",
+      "description": "Menú de trucos en español: F4 abre el menú (vehículos, jugador, armas, mundo, clima, hora). F5 vehículo, F6 armas, F7 sacar búsqueda, F8 nunca buscado, F9 invencible.",
+      "requires": "VIper",
+      "url": "https://github.com/mauri9911/Blacksi-Port/releases/download/mod-blacksi-trainer-0.1.0/blacksi-trainer-0.1.0.zip",
+      "sha256": "92032a85e6462670f798071cb74afe0dbeee989529711fe3b5062b86fc415435",
+      "files": [
+        "blacksi_trainer.dll"
+      ]
+    },
+    {
       "id": "blacksi-mp",
       "name": "Blacksi MP — Multijugador fantasma",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "author": "Blacksi",
       "icon": "👥",
       "description": "Ves a otro jugador caminando en tu mundo (2 jugadores, misma LAN o VPN). Activalo en Mods → Multijugador y poné la IP del otro. F3 prende/apaga.",
       "requires": "VIper",
-      "url": "https://github.com/mauri9911/Blacksi-Port/releases/download/mod-blacksi-mp-0.1.1/blacksi-mp-0.1.1.zip",
-      "sha256": "c73d0e2c0129754c937d057b3c3336fc815d853b3e0891409877b1c4f82de80f",
+      "url": "https://github.com/mauri9911/Blacksi-Port/releases/download/mod-blacksi-mp-0.1.2/blacksi-mp-0.1.2.zip",
+      "sha256": "9d80e9e6e70fd47cdc3863468565bfc1abafb1d42f80e241e24aabc06dafd711",
       "files": [
         "blacksi_mp.dll"
       ]
