@@ -1,4 +1,4 @@
-//! Blacksi MP: multijugador "fantasma" para 2.
+﻿//! Blacksi MP: multijugador "fantasma" para 2.
 //!
 //! Cada 100 ms el mod escribe la posicion y el rumbo del jugador en `mods\blacksi-mp\me.txt` y lee
 //! la del otro de `mods\blacksi-mp\peer.txt`. El launcher de Blacksi Port hace de relay: manda
@@ -10,7 +10,7 @@
 //!
 //! | Accion       | Tecla | Que hace                          |
 //! |--------------|-------|-----------------------------------|
-//! | `mp_toggle`  | F6    | Prende / apaga el multijugador.   |
+//! | `mp_toggle`  | F3    | Prende / apaga el multijugador.   |
 
 #![no_std]
 
@@ -58,11 +58,11 @@ fn register(m: &mut Mod) {
             }
             Ok(Flow::Continue)
         });
-        g.notify("Blacksi MP listo (F6 prende/apaga).")
+        g.notify("Blacksi MP listo (F3 prende/apaga).")
     });
 
     let s = st;
-    m.action("mp_toggle", Key::F6, move |g| {
+    m.action("mp_toggle", Key::F3, move |g| {
         let mut st = s.borrow_mut();
         st.on = !st.on;
         if !st.on {
