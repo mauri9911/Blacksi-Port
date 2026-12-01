@@ -28,6 +28,45 @@ std::arch::global_asm!(
     "mov rsi, rdx",
     "mov rcx, r8",
     "victory_safe_copy_at:",
+    // Under 1 KiB (`VICTORY_SMALL_COPY`, on by default): 16-byte SSE2 moves,
+    // then 8-byte ones and single bytes, avoiding slow `rep movsb` startup on Ryzen.
+    "cmp rcx, r9",
+    "jae 17f",
+    "cmp rcx, 32",
+    "jb 13f",
+    "12:",
+    "movdqu xmm0, xmmword ptr [rsi]",
+    "movdqu xmm1, xmmword ptr [rsi + 16]",
+    "movdqu xmmword ptr [rdi], xmm0",
+    "movdqu xmmword ptr [rdi + 16], xmm1",
+    "add rsi, 32",
+    "add rdi, 32",
+    "sub rcx, 32",
+    "cmp rcx, 32",
+    "jae 12b",
+    "13:",
+    "cmp rcx, 8",
+    "jb 15f",
+    "14:",
+    "mov rax, qword ptr [rsi]",
+    "mov qword ptr [rdi], rax",
+    "add rsi, 8",
+    "add rdi, 8",
+    "sub rcx, 8",
+    "cmp rcx, 8",
+    "jae 14b",
+    "15:",
+    "test rcx, rcx",
+    "jz victory_safe_copy_after",
+    "16:",
+    "mov al, byte ptr [rsi]",
+    "mov byte ptr [rdi], al",
+    "inc rsi",
+    "inc rdi",
+    "dec rcx",
+    "jnz 16b",
+    "jmp victory_safe_copy_after",
+    "17:",
     "rep movsb",
     "victory_safe_copy_after:",
     "mov eax, 1",
@@ -174,7 +213,7 @@ std::arch::global_asm!(
 );
 
 unsafe extern "system" {
-    fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize, small: usize) -> u32;
     fn victory_safe_copy_at();
     fn victory_safe_copy_after();
     fn victory_safe_copy_failed();
@@ -398,7 +437,16 @@ pub(crate) fn on() -> bool {
 pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
-    unsafe { victory_safe_copy(dst, src, len) != 0 }
+    unsafe { victory_safe_copy(dst, src, len, small_copy()) != 0 }
+}
+
+/// Copies under this many bytes go by SSE2 moves, the rest by `rep movsb`
+/// (`VICTORY_SMALL_COPY=<bytes>`, 1024; `0`: all by `rep movsb`).
+fn small_copy() -> usize {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_SMALL_COPY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2048)
+    })
 }
 
 /// For the fault handler: where a fault at instruction `at` is to go on, if

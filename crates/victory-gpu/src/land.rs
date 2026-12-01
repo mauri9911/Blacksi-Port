@@ -203,19 +203,16 @@ struct Pool {
     /// One batch at a time.
     turn: Mutex<()>,
     threads: usize,
-    /// Lock-free batch dispatch: incremented per `each()`, workers steal via `next.fetch_add(1)`.
-    generation: AtomicU64,
-    next: std::sync::atomic::AtomicUsize,
-    count: std::sync::atomic::AtomicUsize,
-    panicked: std::sync::atomic::AtomicBool,
 }
 
 struct State {
     /// What to do with each number below `count`.
     work: Option<Work>,
-    generation: u64,
-    /// Helpers inside a batch.
+    next: usize,
+    count: usize,
+    /// Helpers inside a call.
     running: usize,
+    panicked: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -232,15 +229,11 @@ impl Pool {
 
     fn new(name: &'static str, threads: usize) -> &'static Pool {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
-            state: Mutex::new(State { work: None, generation: 0, running: 0 }),
+            state: Mutex::new(State { work: None, next: 0, count: 0, running: 0, panicked: false }),
             more: Condvar::new(),
             idle: Condvar::new(),
             turn: Mutex::new(()),
             threads,
-            generation: AtomicU64::new(0),
-            next: std::sync::atomic::AtomicUsize::new(0),
-            count: std::sync::atomic::AtomicUsize::new(0),
-            panicked: std::sync::atomic::AtomicBool::new(false),
         }));
         for i in 1..threads {
             // (A helper that is not there is only missed.)
@@ -257,51 +250,21 @@ impl Pool {
     }
 
     fn help(&self) {
-        // (The thread that calls `each` waits for this one's share.)
-        let mut priority = crate::cores::Priority::new();
-        let mut seen_gen = 0u64;
+        let mut state = self.state();
         loop {
-            // Brief spin before sleeping on Condvar to avoid OS wake latency on back-to-back batches.
-            let mut spun = 0u32;
-            while self.generation.load(Ordering::Acquire) == seen_gen && spun < 128 {
-                std::hint::spin_loop();
-                spun += 1;
-            }
-            let work = {
-                let mut state = self.state();
-                loop {
-                    if state.generation != seen_gen
-                        && let Some(work) = state.work
-                    {
-                        seen_gen = state.generation;
-                        state.running += 1;
-                        break work;
-                    }
-                    state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
-                }
+            let Some((work, i)) = take(&mut state) else {
+                state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
+                continue;
             };
-            priority.keep();
-            let count = self.count.load(Ordering::Acquire);
-            let mut failed = false;
-            loop {
-                let i = self.next.fetch_add(1, Ordering::Relaxed);
-                if i >= count {
-                    break;
-                }
-                let working = crate::timeline::span("a landing's job");
-                // SAFETY: counted in `running`, so `each` has not returned.
-                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
-                working.end();
-                if ran.is_err() {
-                    failed = true;
-                    break;
-                }
-            }
-            if failed {
-                self.panicked.store(true, Ordering::Release);
-            }
-            let mut state = self.state();
+            state.running += 1;
+            drop(state);
+            let working = crate::timeline::span("a landing's job");
+            // SAFETY: counted in `running`, so `each` has not returned.
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
+            working.end();
+            state = self.state();
             state.running -= 1;
+            state.panicked |= ran.is_err();
             if state.running == 0 {
                 self.idle.notify_all();
             }
@@ -320,15 +283,9 @@ impl Pool {
         // SAFETY: the lifetime is left out only until this call returns, and
         // it does not before no helper is inside `f` and none can enter.
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
-        {
-            let mut state = self.state();
-            state.work = Some(work);
-            state.generation = state.generation.wrapping_add(1);
-            self.next.store(0, Ordering::Release);
-            self.count.store(count, Ordering::Release);
-            self.panicked.store(false, Ordering::Relaxed);
-            self.generation.store(state.generation, Ordering::Release);
-        }
+        let mut state = self.state();
+        (state.work, state.next, state.count, state.panicked) = (Some(work), 0, count, false);
+        drop(state);
         if count > self.threads {
             self.more.notify_all();
         } else {
@@ -336,27 +293,33 @@ impl Pool {
         }
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             loop {
-                let i = self.next.fetch_add(1, Ordering::Relaxed);
-                if i >= count {
-                    break;
-                }
+                let Some((_, i)) = take(&mut self.state()) else { break };
                 f(i);
             }
         }));
-        // Stop any late helper from claiming further indices.
-        self.count.store(0, Ordering::Release);
         let mut state = self.state();
+        // (After a panic here: nothing more is begun.)
         state.work = None;
         while state.running > 0 {
             state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
         }
+        let panicked = state.panicked;
         drop(state);
-        let panicked = self.panicked.load(Ordering::Acquire);
         if let Err(panic) = ran {
             std::panic::resume_unwind(panic);
         }
         assert!(!panicked, "a job of landing panicked");
     }
+}
+
+/// The next number of the batch, if there is one.
+fn take(state: &mut State) -> Option<(Work, usize)> {
+    let work = state.work?;
+    if state.next >= state.count {
+        return None;
+    }
+    state.next += 1;
+    Some((work, state.next - 1))
 }
 
 /// [`Pool::each`] on the threads kept for landing.
@@ -524,9 +487,8 @@ pub(crate) struct Notes {
     landed: Vec<(usize, *const crate::shadow::Shadow)>,
 }
 
-// SAFETY: the pointers target `Shadow` (which is `Sync`) and are kept alive by the caller until `flush`.
+// SAFETY: the pointers are used by the job that has the notes, in `flush`.
 unsafe impl Send for Notes {}
-unsafe impl Sync for Notes {}
 
 /// Whether a copy a landing went through is noted as up to date with it
 /// (`VICTORY_LAND_TAKEN=0`: it is not, and the next refresh copies the 64
@@ -554,14 +516,6 @@ fn taken() -> bool {
 static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Notes {
-    /// Combines another job's notes into this batch so `flush()` takes
-    /// `GUARDS` and `JOURNAL` once per landing instead of once per job.
-    pub(crate) fn merge(&mut self, mut other: Notes) {
-        self.pages.append(&mut other.pages);
-        self.spans.append(&mut other.spans);
-        self.landed.append(&mut other.landed);
-    }
-
     /// At the end of a job: what it wrote beside the guards is noted.
     pub(crate) fn flush(&mut self) {
         if self.pages.is_empty() {

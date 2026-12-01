@@ -3,7 +3,7 @@
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-$Version   = "v2.0.0"
+$Version   = "v2.2.1"
 $AppTitle  = "Secret Americas | Blacksi Port $Version"
 $Repo      = "F:\victory-data\foxhound"
 $GameExe   = "F:\GTAVI\GTA6-mllorente37dump\game_scarlett_master.exe"
@@ -46,8 +46,10 @@ $hw = Get-HardwareInfo
 function Set-VictoryEnv {
     Get-ChildItem Env: | Where-Object { $_.Name -like "VICTORY_*" -or $_.Name -like "VILOCITY_*" } | ForEach-Object { Remove-Item "Env:$($_.Name)" -ErrorAction SilentlyContinue }
 
-    $workers   = if ($hw.Cores -le 6) { "6" } else { "6" }
-    $barMb     = if ($hw.TotalRamGB -le 18) { "512" } else { "1024" }
+    $workers   = if ($hw.Cores -le 4) { "4" } else { "6" }
+    $landWorkers = if ($hw.Cores -le 4) { "4" } else { "8" }
+    # Ventanas de memoria directo a VRAM por ReBAR (16 GB). El port igual deja de usarla si queda menos de 1/5 libre.
+    $barMb     = if ($hw.TotalRamGB -le 18) { "512" } else { "4096" }
     $discardMb = if ($hw.TotalRamGB -le 18) { "5120" } else { "4096" }
 
     $base = @{
@@ -67,7 +69,7 @@ function Set-VictoryEnv {
         VICTORY_WC_NO_BACK            = "1"; VICTORY_WC_NO_BACK_MIN_KB = "1024"
         VICTORY_SOFT_VIEWS            = "copies"
         VICTORY_TEXTURE_POOL          = "1"; VICTORY_RIPE_BLOCKS = "0"; VICTORY_TEXTURE_NO_WAIT = "1"; VICTORY_TEXTURE_CATCHUP = "0"
-        VICTORY_TEXTURE_STAGE_MS      = "16"; VICTORY_LEVELS_ON_DEMAND = "0"
+        VICTORY_TEXTURE_STAGE_MS      = "8"; VICTORY_LEVELS_ON_DEMAND = "0"
         VICTORY_PRELUDE_UPLOADS       = "1"; VICTORY_SHOW_NEW_LATER = "1"; VICTORY_POOL_SMALL = "0"; VICTORY_TABLED_REREAD = "1"
         VICTORY_QUEUE_HOST_TEXTURES   = "0"
         VICTORY_HEAP_SYNC_FIRST       = "1"; VICTORY_SYNC_IN_PLACE = "1"; VICTORY_SPANS_QUICK = "1"; VICTORY_SYNC_FINE = "1"
@@ -85,10 +87,10 @@ function Set-VictoryEnv {
         VICTORY_WIDE_THREADS          = $workers
         VICTORY_WIDE_SPIN             = "200"
         VICTORY_NT_COPY               = "1"
-        VICTORY_COPY_PARALLEL_KB      = "512"
+        VICTORY_COPY_PARALLEL_KB      = "256"
         VICTORY_WC_BAR                = "1"
         VICTORY_WINDOWS_BAR_MB        = $barMb
-        VICTORY_TEXSPK_PASS_MS        = "8"
+        VICTORY_TEXSPK_PASS_MS        = "4"
         VICTORY_EARLY_TEXTURES_MS     = "4"
         VICTORY_RECHECK_SOON          = "0"
         VICTORY_PASSES_HOT            = "1"
@@ -99,7 +101,7 @@ function Set-VictoryEnv {
         VICTORY_FILL_TITLE            = "2"
         VICTORY_PLACED_ORDER          = "1"
         VICTORY_LAND_SKIP             = "1"
-        VICTORY_LAND_THREADS          = $workers
+        VICTORY_LAND_THREADS          = $landWorkers
         VICTORY_JOIN_PARTS            = $workers
     }
     foreach ($k in $base.Keys) { Set-Item "Env:$k" $base[$k] }
@@ -148,6 +150,8 @@ function Set-VictoryEnv {
         if (Test-Path $bindDst) { $env:VICTORY_MNK_BINDINGS = $bindDst }
     }
     $env:VICTORY_LOG = if ($chkDetailLog -and $chkDetailLog.Checked) { "info" } else { "warn" }
+    # Sin tope de 30: el juego espera el tick de 33,3 ms antes de cada present, asi un frame de 40 ms se va a 66,6 (15 fps). 0 = sin espera, y el loader parchea la tasa del juego a "sin limite".
+    $env:VICTORY_FRAME_INTERVAL_MS = "0"
 }
 
 # --- Colores y fuentes ---
@@ -422,7 +426,8 @@ $btnLaunch.Add_Click({ Start-GameDirect })
 # --- Precarga con progreso (abre consola visible de Shaders + Warm v2.0) ---
 $btnPreload.Add_Click({
     $txtLog.AppendText("[$(Get-Date -Format 'HH:mm:ss')] Abriendo consola de Shaders + Warm v2.0...`r`n")
-    Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"C:\Users\Mauricio\Desktop\LEONIDA\warm_v2.ps1`""
+    $warmScript = Join-Path $PSScriptRoot "Warm_Blacksi_v2.ps1"
+    Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$warmScript`""
 })
 
 # --- Timer de actualización (cada 500 ms) ---

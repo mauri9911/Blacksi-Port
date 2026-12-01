@@ -1667,11 +1667,11 @@ fn lds_bounds() -> bool {
     super::water_light() && !std::env::var("VICTORY_LDS_BOUNDS").is_ok_and(|v| v.trim() == "0")
 }
 
-/// Whether LDS atomics in loops go without a meeting of the host waves ([`LdsOrder::looped`]):
-/// with [`super::water_light`] on, unless `VICTORY_LDS_LOOP_ATOMICS=0` (they meet, as before).
+/// Whether LDS atomics in loops go without a meeting of the host waves ([`LdsOrder::looped`];
+/// `VICTORY_LDS_LOOP_ATOMICS=0`: they meet, as before 2026-11-27).
 fn loop_atomics_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    super::water_light() && *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_LOOP_ATOMICS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_LOOP_ATOMICS").is_none_or(|v| v != "0"))
 }
 
 /// `VICTORY_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before

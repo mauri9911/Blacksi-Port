@@ -149,12 +149,13 @@ impl Heap {
         self.host
             .get_or_init(|| {
                 let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                h.with_batched_queue_writes(|| {
+                let mut h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+                {
+                    let mut batch = host::QueueFlusher::new_unpublished(&mut h);
                     for i in pending.drain(..) {
-                        h.mirror(i, self.start + u64::from(i) * step, false);
+                        batch.mirror(i, self.start + u64::from(i) * step, false);
                     }
-                });
+                }
                 Some(h)
             })
             .as_ref()
@@ -188,6 +189,51 @@ const SHADER_VISIBLE: u32 = 1;
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
+/// Diagnostics: where in the title's big view heaps slots hold a view of ours: per heap its
+/// slots, how many hold one, how many of those by each 65,536 slots, and how many lie at or
+/// past `shown`, the number of the title's slots a host heap of 1,000,000 shows (NVIDIA:
+/// 737,855 with the dynamic slots taken off). A view up there is one no shader of ours can
+/// reach: it reads other slots' tables or the null slot. (The title's phone interface target
+/// was drawn and shown at a low slot, yet nothing sampled it: capture opt13, 2026-11-29.)
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn slots_in_use(shown: u32) -> Vec<String> {
+    const BUCKET: usize = 1 << 16;
+    let heaps: Vec<(u64, u64)> = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().map(|&(start, end, _)| (start, end)).collect();
+    let step = increment(0).unwrap_or(32) as usize;
+    let mut lines = Vec::new();
+    for (start, end) in heaps {
+        let slots = (end - start) as usize / step;
+        if slots < 500_000 {
+            continue;
+        }
+        let mut buckets = vec![0u32; slots.div_ceil(BUCKET)];
+        let (mut held, mut past, mut highest) = (0u32, 0u32, 0usize);
+        let mut piece = vec![0u8; BUCKET * step];
+        for (b, bucket) in buckets.iter_mut().enumerate() {
+            let first = b * BUCKET;
+            let n = BUCKET.min(slots - first);
+            let bytes = &mut piece[..n * step];
+            if !crate::host::read_into((start as usize + first * step) as *const u8, bytes) {
+                continue;
+            }
+            for i in 0..n {
+                if bytes[i * step..i * step + 4] == VIEW_TAG.to_le_bytes() {
+                    *bucket += 1;
+                    held += 1;
+                    highest = first + i;
+                    if first + i >= shown as usize {
+                        past += 1;
+                    }
+                }
+            }
+        }
+        lines.push(format!(
+            "the title's view heap at {start:#x}: {slots} slots, {held} hold a view (the highest {highest}), {past} of them at or past slot {shown}; by 65,536 slots: {buckets:?}"
+        ));
+    }
+    lines
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
@@ -206,6 +252,12 @@ fn mirror(handle: u64) {
     let Some(index) = heap.index(handle) else {
         return;
     };
+    if let Some(host) = heap.host.get() {
+        if let Some(host) = host {
+            host.mirror(index, handle, false);
+        }
+        return;
+    }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
@@ -213,6 +265,85 @@ fn mirror(handle: u64) {
             drop(pending);
             if let Some(host) = host {
                 host.mirror(index, handle, false);
+            }
+        }
+    }
+}
+
+/// Mirrors `count` consecutive descriptors of stride `step` starting at `dst`,
+/// hoisting the `SHADER_HEAPS` lookup when
+/// `count > 1` and the range lies inside a single shader-visible heap.
+#[cfg(windows)]
+fn mirror_range(dst: u64, count: u32, step: u64) {
+    if count == 0 {
+        return;
+    }
+    if count == 1 {
+        mirror(dst);
+        return;
+    }
+    let Some(len) = u64::from(count).checked_mul(step) else {
+        return;
+    };
+    let Some(range_end) = dst.checked_add(len) else {
+        return;
+    };
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut overlaps = heaps.iter().filter(|&&(start, end, _)| dst < end && start < range_end);
+    let Some(&(start, end, at)) = overlaps.next() else {
+        return;
+    };
+    if dst < start || range_end > end || overlaps.next().is_some() {
+        drop(heaps);
+        for i in 0..u64::from(count) {
+            mirror(dst + i * step);
+        }
+        return;
+    };
+    // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
+    // the `SHADER_HEAPS` lock we hold here.
+    let heap = unsafe { &*(at as *const Heap) };
+    let Some(first) = heap.index(dst) else {
+        return;
+    };
+    let Some(heap_step) = increment(heap.desc.kind).map(u64::from) else {
+        return;
+    };
+    if heap_step != step || dst - start != u64::from(first) * step {
+        drop(heaps);
+        for i in 0..u64::from(count) {
+            mirror(dst + i * step);
+        }
+        return;
+    }
+    if let Some(host) = heap.host.get() {
+        if let Some(host) = host {
+            for i in 0..count {
+                let index = first + i;
+                if index >= heap.desc.count {
+                    break;
+                }
+                host.mirror(index, dst + u64::from(i) * step, false);
+            }
+        }
+        return;
+    }
+    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+    match heap.host.get() {
+        None => {
+            let avail = heap.desc.count.saturating_sub(first).min(count);
+            pending.extend(first..first + avail);
+        }
+        Some(host) => {
+            drop(pending);
+            if let Some(host) = host {
+                for i in 0..count {
+                    let index = first + i;
+                    if index >= heap.desc.count {
+                        break;
+                    }
+                    host.mirror(index, dst + u64::from(i) * step, false);
+                }
             }
         }
     }
@@ -274,8 +405,6 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
     STARTED.call_once(|| {
         let made = std::thread::Builder::new().name("victory-heap-sync".into()).spawn(|| {
             crate::cores::keep_on_fast_cores("victory-heap-sync");
-            // (The submitting thread waits for its rounds.)
-            let mut priority = crate::cores::Priority::new();
             let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
             /// A round is over, however it ends.
             struct Over;
@@ -304,7 +433,6 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                     }
                 }
                 drop(r);
-                priority.keep();
                 let _over = asked.then(|| {
                     last = std::time::Instant::now();
                     Over
@@ -460,15 +588,13 @@ pub(crate) fn sync_heaps() {
         let before = host.copied_before(frame);
         let of_tables = std::sync::atomic::AtomicU64::new(0);
         crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
-            host.with_batched_queue_writes(|| {
-                for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
-                    if host.copied_tabled(index, frame) {
-                        of_tables.fetch_add(1, Relaxed);
-                    } else {
-                        host.mirror(index, start + u64::from(index) * step, false);
-                    }
+            for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
+                if host.copied_tabled(index, frame) {
+                    of_tables.fetch_add(1, Relaxed);
+                } else {
+                    host.mirror(index, start + u64::from(index) * step, false);
                 }
-            });
+            }
         });
         let of_tables = of_tables.into_inner();
         tabled += of_tables;
@@ -494,98 +620,109 @@ pub(crate) fn sync_heaps() {
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
-        let found: Vec<std::sync::OnceLock<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
+        let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
         crate::land::each_view(true, found.len(), &|n| {
-            thread_local! {
-                static SYNC_SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<u32>, Vec<u64>)> =
-                    const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
-            }
             let mut out = SyncPart::default();
-            SYNC_SCRATCH.with(|cell| {
-                let mut scratch = cell.borrow_mut();
-                let (ref mut page_bytes, ref mut changed, ref mut bits) = *scratch;
-                for &(from, to) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
-                    let slots = changed_slots(from, to, start as usize, step, mirrored_count);
-                    // A record that straddles the range's ends is left
-                    // to the range that holds its first byte.
-                    let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
-                    let lead = (start + first * step) as usize;
-                    let records: &[u8] = if in_place {
-                        let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
-                        changed.clear();
-                        // SAFETY: as below; title memory is read by a copy that
-                        // fails where a page is not there.
-                        let whole =
-                            unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, bits, changed) };
-                        out.pages += 1;
-                        out.views += u64::from(crate::watch::guarded(from, to));
-                        out.bytes += (to - from) as u64;
-                        out.looked += count;
-                        out.short += u64::from(!whole);
-                        // SAFETY: this part's records alone, which nothing else
-                        // writes meanwhile.
-                        unsafe { copied.seen(first as u32, count as usize) }
-                    } else {
-                        page_bytes.resize(to - from, 0);
-                        if !crate::host::read_into(from as *const u8, page_bytes) {
-                            continue;
-                        }
-                        out.pages += 1;
-                        out.views += u64::from(crate::watch::guarded(from, to));
-                        out.bytes += (to - from) as u64;
-                        let Some(records) = page_bytes.get(lead.wrapping_sub(from)..) else {
-                            continue;
-                        };
-                        let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
-                        out.looked += count;
-                        changed.clear();
-                        // SAFETY: the parts are ranges of the heap apart from one
-                        // another, and only records that lie whole in one are its.
-                        unsafe { copied.changes(first as u32, &records[..(count * step) as usize], changed) };
-                        records
-                    };
-                    for &index in changed.iter() {
-                        let at = (u64::from(index) - first) as usize * step as usize;
-                        let word = |n: usize| {
-                            records
-                                .get(at + 4 * n..at + 4 * n + 4)
-                                .and_then(|b| b.try_into().ok())
-                                .map_or(0, u32::from_le_bytes)
-                        };
-                        if !samplers && word(0) == VIEW_TAG {
-                            if host.copied_tabled(index, frame) {
-                                out.tabled += 1;
-                                continue;
-                            }
-                            if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
-                                out.wait.push(index);
-                                continue;
-                            }
-                        }
-                        if word(0) != VIEW_TAG && host.shows_none(index) {
-                            out.nothing += 1;
-                            continue;
-                        }
-                        out.make.push(index);
-                        out.kinds[if samplers {
-                            3
-                        } else if word(0) != VIEW_TAG {
-                            0
-                        } else if word(2) >> KIND_SHIFT == 0 {
-                            1
-                        } else {
-                            2
-                        }] += 1;
+            let mut page_bytes: Vec<u8> = Vec::new();
+            let mut changed: Vec<u32> = Vec::new();
+            let mut bits: Vec<u64> = Vec::new();
+            for &(from, to) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
+                let slots = changed_slots(from, to, start as usize, step, mirrored_count);
+                // A record that straddles the range's ends is left
+                // to the range that holds its first byte.
+                let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
+                let lead = (start + first * step) as usize;
+                let records: &[u8] = if in_place {
+                    // Read where they are, each record once, and compared
+                    // as it is read (`host::Copied::changes_in_place`).
+                    let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
+                    changed.clear();
+                    // SAFETY: as below; title memory is read by a copy that
+                    // fails where a page is not there.
+                    let whole =
+                        unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
+                    out.pages += 1;
+                    out.views += u64::from(crate::watch::guarded(from, to));
+                    out.bytes += (to - from) as u64;
+                    out.looked += count;
+                    out.short += u64::from(!whole);
+                    // What was read of the changed records is in the records
+                    // last seen now.
+                    // SAFETY: this part's records alone, which nothing else
+                    // writes meanwhile.
+                    unsafe { copied.seen(first as u32, count as usize) }
+                } else {
+                    // The page's records are read through the kernel, into a
+                    // copy: a page the title unmaps meanwhile fails the read
+                    // where 2,048 reads in place would fault.
+                    page_bytes.resize(to - from, 0);
+                    if !crate::host::read_into(from as *const u8, &mut page_bytes) {
+                        continue;
                     }
+                    out.pages += 1;
+                    out.views += u64::from(crate::watch::guarded(from, to));
+                    out.bytes += (to - from) as u64;
+                    let Some(records) = page_bytes.get(lead.wrapping_sub(from)..) else {
+                        continue;
+                    };
+                    let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
+                    out.looked += count;
+                    // Only the records that are not the ones last seen
+                    // there (`host::Copied::changes`).
+                    changed.clear();
+                    // SAFETY: the parts are ranges of the heap apart from one
+                    // another, and only records that lie whole in one are its.
+                    unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
+                    records
+                };
+                for &index in &changed {
+                    let at = (u64::from(index) - first) as usize * step as usize;
+                    let word = |n: usize| {
+                        records
+                            .get(at + 4 * n..at + 4 * n + 4)
+                            .and_then(|b| b.try_into().ok())
+                            .map_or(0, u32::from_le_bytes)
+                    };
+                    if !samplers && word(0) == VIEW_TAG {
+                        // A draw's own table: the draw makes what it
+                        // reads of it (`draw.rs` `tables`).
+                        if host.copied_tabled(index, frame) {
+                            out.tabled += 1;
+                            continue;
+                        }
+                        // Buffer views and placed textures get no host
+                        // slot from this anyway, they wait for a draw
+                        // or a pass: noted some frames on, unless a
+                        // draw's table turns out to hold them.
+                        if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
+                            out.wait.push(index);
+                            continue;
+                        }
+                    }
+                    // No view, in a slot that shows none: nothing to make or
+                    // unmake (32,000 of 41,000 a frame on the water, run
+                    // b2-water).
+                    if word(0) != VIEW_TAG && host.shows_none(index) {
+                        out.nothing += 1;
+                        continue;
+                    }
+                    out.make.push(index);
+                    out.kinds[if samplers {
+                        3
+                    } else if word(0) != VIEW_TAG {
+                        0
+                    } else if word(2) >> KIND_SHIFT == 0 {
+                        1
+                    } else {
+                        2
+                    }] += 1;
                 }
-            });
-            let _ = found[n].set(out);
+            }
+            *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
         drop(copied);
         for part in found {
-            let Some(mut part) = part.into_inner() else {
-                continue;
-            };
+            let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());
             pages += part.pages;
             views += part.views;
             bytes += part.bytes;
@@ -604,11 +741,9 @@ pub(crate) fn sync_heaps() {
         spent[1] += since(began);
         let began = std::time::Instant::now();
         crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
-            host.with_batched_queue_writes(|| {
-                for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
-                    host.mirror(index, start + u64::from(index) * step, false);
-                }
-            });
+            for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
+                host.mirror(index, start + u64::from(index) * step, false);
+            }
         });
         spent[2] += since(began);
         if !wait.is_empty() {
@@ -842,16 +977,53 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
 }
 
 /// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
+/// `heap`, if that host heap instance (`id`) still exists.
 #[cfg(windows)]
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
-        host.release(first, n);
+        host.release(id, first, n);
     }
+}
+
+/// Gives back a batch of dynamic slot ranges under a single `SHADER_HEAPS`
+/// read lock, grouping consecutive runs belonging to the same heap and `id`.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_batch(items: impl IntoIterator<Item = (usize, u64, u32, u32)>) {
+    let mut iter = items.into_iter().peekable();
+    if iter.peek().is_none() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut current: Option<(usize, u64, Option<&host::HostHeap>)> = None;
+    let mut batch: Vec<(u32, u32)> = Vec::new();
+    let flush = |current: &Option<(usize, u64, Option<&host::HostHeap>)>, batch: &mut Vec<(u32, u32)>| {
+        if let Some((_, id, Some(host))) = current
+            && !batch.is_empty()
+        {
+            host.release_many(*id, batch);
+        }
+        batch.clear();
+    };
+    for (heap, id, first, n) in iter {
+        if !matches!(current, Some((h, i, _)) if h == heap && i == id) {
+            flush(&current, &mut batch);
+            let host = if heaps.iter().any(|&(_, _, h)| h == heap) {
+                // SAFETY: registered heaps are live (removed when dropped).
+                unsafe { &*(heap as *const Heap) }.host.get().and_then(Option::as_ref)
+            } else {
+                None
+            };
+            current = Some((heap, id, host));
+        }
+        if matches!(current, Some((_, _, Some(_)))) {
+            batch.push((first, n));
+        }
+    }
+    flush(&current, &mut batch);
 }
 
 /// Runs `f` with the host heap of the title's largest view heap, if there is
@@ -886,6 +1058,57 @@ pub(crate) fn constant_slot(
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.constant_at(index, buffer, gpu, size);
+    }
+}
+
+/// Batched [`constant_slot`] for many dynamic slots pointing into the same
+/// `buffer`, taking `SHADER_HEAPS`'s read lock once and caching the host heap
+/// across contiguous runs of the same heap.
+#[cfg(windows)]
+pub(crate) fn constant_slots(
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    slots: &[(usize, u32, u64, u32)],
+) {
+    if slots.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let resolve = |heap: usize| -> Option<&host::HostHeap> {
+        if heaps.iter().any(|&(_, _, id)| id == heap) {
+            // SAFETY: registered heaps are live (removed when dropped).
+            unsafe { &*(heap as *const Heap) }.host.get().and_then(|o| o.as_ref())
+        } else {
+            None
+        }
+    };
+    let mut cached: Option<(usize, Option<&host::HostHeap>)> = None;
+    let mut batch: Vec<(u32, u64, u32)> = Vec::with_capacity(slots.len());
+    for &(heap, index, gpu, size) in slots {
+        match cached {
+            Some((id, host)) if id == heap => {
+                if host.is_some() {
+                    batch.push((index, gpu, size));
+                }
+            }
+            _ => {
+                if let Some((_, Some(prev_host))) = cached
+                    && !batch.is_empty()
+                {
+                    prev_host.constant_at_batch(buffer, &batch);
+                    batch.clear();
+                }
+                let host = resolve(heap);
+                cached = Some((heap, host));
+                if host.is_some() {
+                    batch.push((index, gpu, size));
+                }
+            }
+        }
+    }
+    if let Some((_, Some(host))) = cached
+        && !batch.is_empty()
+    {
+        host.constant_at_batch(buffer, &batch);
     }
 }
 
@@ -1014,7 +1237,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -1071,121 +1294,16 @@ impl View {
 /// without the address: as many as the title has kinds of textures and
 /// buffers, however often it moves them).
 /// `VICTORY_VIEW_INLINE=0`: every view is an entry, as before.
-#[derive(Default)]
-struct ViewHasher(u64);
-
-impl std::hash::Hasher for ViewHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
-        }
-    }
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517cc1b727220a95);
-    }
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
-    }
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517cc1b727220a95);
-    }
-}
-
-type FastMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<ViewHasher>>;
-
-/// Lock-free append-only paged mirror of `Views::shapes` so `view_at` for
-/// `PLACED` views never acquires `VIEWS.read()`.
-const SHAPE_PAGE_SIZE: usize = 1024;
-const SHAPE_PAGES_COUNT: usize = SHAPES / SHAPE_PAGE_SIZE;
-static SHAPE_PAGES: [std::sync::atomic::AtomicPtr<[Shape; SHAPE_PAGE_SIZE]>; SHAPE_PAGES_COUNT] =
-    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; SHAPE_PAGES_COUNT];
-static SHAPES_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Dedicated lock for `PLACED` shapes so creating/looking up placed shapes
-/// never contends with `VIEWS` (`view_at` / `entry_of` / `forget`).
-static SHAPE_INDEX: std::sync::RwLock<FastMap<Shape, u32>> =
-    std::sync::RwLock::new(std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()));
-
-fn shape_get_or_insert(shape: Shape) -> Option<u32> {
-    if let Some(&at) = SHAPE_INDEX.read().unwrap_or_else(|e| e.into_inner()).get(&shape) {
-        return Some(at);
-    }
-    let mut map = SHAPE_INDEX.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(&at) = map.get(&shape) {
-        return Some(at);
-    }
-    let at = SHAPES_LEN.load(std::sync::atomic::Ordering::Acquire);
-    if at >= SHAPES {
-        return None;
-    }
-    shape_publish(at, shape);
-    map.insert(shape, at as u32);
-    Some(at as u32)
-}
-
-#[inline]
-fn shape_publish(at: usize, shape: Shape) {
-    use std::sync::atomic::Ordering::{Acquire, Release};
-    let page_idx = at / SHAPE_PAGE_SIZE;
-    let slot_idx = at % SHAPE_PAGE_SIZE;
-    let mut ptr = SHAPE_PAGES[page_idx].load(Acquire);
-    if ptr.is_null() {
-        let boxed: Box<[Shape; SHAPE_PAGE_SIZE]> = Box::new([(false, [0; 14], [0; 14]); SHAPE_PAGE_SIZE]);
-        ptr = Box::into_raw(boxed);
-        SHAPE_PAGES[page_idx].store(ptr, Release);
-    }
-    // SAFETY: called exclusively under `VIEWS.write()`, slot `at` is written once before `SHAPES_LEN` advances.
-    unsafe { (*ptr)[slot_idx] = shape };
-    SHAPES_LEN.store(at + 1, Release);
-}
-
-#[inline]
-fn placed_of_lockfree(i: u32, generation: u32) -> Option<View> {
-    use std::sync::atomic::Ordering::Acquire;
-    let payload = payload(i, generation);
-    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-    let idx = (payload >> PLACED_ADDRESS_BITS) as usize;
-    if idx >= SHAPES_LEN.load(Acquire) {
-        return None;
-    }
-    let ptr = SHAPE_PAGES[idx / SHAPE_PAGE_SIZE].load(Acquire);
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: `idx < SHAPES_LEN` (Acquire) guarantees the page and slot were initialized before `Release`.
-    let (unordered, resource, rest) = unsafe { (*ptr)[idx % SHAPE_PAGE_SIZE] };
-    let mut desc = [0u32; 16];
-    desc[..10].copy_from_slice(&rest[..10]);
-    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-    desc[12..].copy_from_slice(&rest[10..]);
-    Some(View::Placed(unordered, resource, desc))
-}
-
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: FastMap<View, u32>,
+    index: std::collections::BTreeMap<View, u32>,
     /// Entries naming each resource.
-    by_resource: FastMap<usize, Vec<u32>>,
+    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
     /// The shapes of views of placed memory, and where each is.
-    #[allow(dead_code)]
     shapes: Vec<Shape>,
-    #[allow(dead_code)]
-    shape_index: FastMap<Shape, u32>,
-    /// Entries of views that no resource releases (constant buffer views
-    /// and views of placed memory that did not fit a record), oldest first,
-    /// with the generation each was made at: past [`ownerless_cap`] the
-    /// oldest is freed, so they cannot grow for the whole run.
-    ownerless: std::collections::VecDeque<(u32, u32)>,
+    shape_index: std::collections::BTreeMap<Shape, u32>,
 }
 
 /// Read far more often than written: every slot a draw reads through a
@@ -1194,32 +1312,12 @@ struct Views {
 /// or shape) and a released resource take it alone.
 static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
-    index: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
-    by_resource: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+    index: std::collections::BTreeMap::new(),
+    by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
     shapes: Vec::new(),
-    shape_index: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
-    ownerless: std::collections::VecDeque::new(),
+    shape_index: std::collections::BTreeMap::new(),
 });
-
-/// How many table entries of views without a resource are kept
-/// ([`Views::ownerless`]). Once the shapes of placed views are full (the
-/// title makes far more of them than it has kinds of textures: 4,194,304
-/// after half an hour of play), every placed view it writes becomes such an
-/// entry, some 15,000 a second: kept for the run they took 16.7 GB after 70
-/// minutes and the frame rate fell by half. A descriptor names the view it
-/// was written with for a frame or a few, so the oldest of a million are
-/// long out of use; one naming a freed entry reads as stale (no view).
-/// `VICTORY_OWNERLESS_VIEWS=<n>` keeps `n` (0: all, as before).
-fn ownerless_cap() -> usize {
-    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        std::env::var("VICTORY_OWNERLESS_VIEWS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(1 << 20)
-    })
-}
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -1305,6 +1403,39 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
     )
 }
 
+/// Diagnostics: which words of placed views' shapes vary. Each new shape's
+/// 29 words (unordered, the resource's 14, the view's 14 without its
+/// address) go into a set per word, of at most 4,096 values; at 1,000 shapes
+/// and then every 50,000 the distinct values per word are logged, with the
+/// last shape's words. (Shapes were meant to be as many as the title has
+/// kinds of textures and buffers; run leak1 filled all 4,194,304.)
+#[cfg(all(windows, feature = "diagnostics"))]
+fn shape_census(shape: &Shape, count: usize) {
+    use std::collections::HashSet;
+    static SEEN: std::sync::Mutex<Vec<HashSet<u32>>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.is_empty() {
+        seen.resize_with(29, HashSet::new);
+    }
+    let (unordered, resource, rest) = shape;
+    let words: Vec<u32> = std::iter::once(u32::from(*unordered)).chain(resource.iter().copied()).chain(rest.iter().copied()).collect();
+    for (set, &w) in seen.iter_mut().zip(&words) {
+        if set.len() < 4096 {
+            set.insert(w);
+        }
+    }
+    if count == 1000 || (count > 0 && count % 50_000 == 0) {
+        let distinct: Vec<String> = seen.iter().map(|s| s.len().to_string()).collect();
+        let last: Vec<String> = words.iter().map(|w| format!("{w:x}")).collect();
+        tracing::info!(
+            shapes = count,
+            "placed view shapes, distinct values per word (0 unordered, 1-14 the resource, 15-24 the view's words 0-9, 25-28 its words 12-15): {}; the last: {}",
+            distinct.join(" "),
+            last.join(" ")
+        );
+    }
+}
+
 /// The record words that name the view of placed memory at `address` with
 /// shape number `shape`.
 fn placed_words(shape: u32, address: u64) -> [u32; 2] {
@@ -1314,7 +1445,6 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
 impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
-    #[allow(dead_code)]
     fn shape(&mut self, shape: Shape) -> Option<u32> {
         if let Some(&at) = self.shape_index.get(&shape) {
             return Some(at);
@@ -1322,15 +1452,15 @@ impl Views {
         if self.shapes.len() >= SHAPES {
             return None;
         }
+        #[cfg(all(windows, feature = "diagnostics"))]
+        shape_census(&shape, self.shapes.len());
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
-        shape_publish(at as usize, shape);
         Some(at)
     }
 
     /// The view of placed memory [`placed_words`] named.
-    #[allow(dead_code)]
     fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
         let payload = payload(i, generation);
         let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
@@ -1351,40 +1481,6 @@ impl Views {
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
-        self.entry_kept(view, ownerless_cap())
-    }
-
-    /// [`entry`](Self::entry), keeping at most `cap` entries of views
-    /// without a resource (0: all).
-    fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
-        let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
-        let fresh = !self.index.contains_key(&view);
-        let words = self.entry_made(view);
-        if ownerless && fresh {
-            self.ownerless.push_back((words[0], words[1]));
-            while cap != 0 && self.ownerless.len() > cap {
-                let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
-                self.free_ownerless(i, generation);
-            }
-        }
-        words
-    }
-
-    /// Frees entry `i` if it still holds the view it had at `generation`
-    /// (it may have been freed and made again for another view since).
-    fn free_ownerless(&mut self, i: u32, generation: u32) {
-        let Some((view, current)) = self.list.get(i as usize).cloned() else {
-            return;
-        };
-        if current != generation || self.index.get(&view) != Some(&i) {
-            return;
-        }
-        self.index.remove(&view);
-        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        self.free.push(i);
-    }
-
-    fn entry_made(&mut self, view: View) -> [u32; 2] {
         let i = match self.index.get(&view) {
             Some(&i) => i,
             None => {
@@ -1424,8 +1520,10 @@ fn words_for(view: View) -> [u32; 2] {
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
-                    // Uses dedicated `SHAPE_INDEX` lock — never touches `VIEWS`.
-                    if let Some(shape) = shape_get_or_insert(shape) {
+                    // Nearly every placed view has a shape seen before.
+                    let known = views_read().shape_index.get(&shape).copied();
+                    let shape = known.or_else(|| views_write().shape(shape));
+                    if let Some(shape) = shape {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
                         return placed_words(shape, address);
                     }
@@ -1544,15 +1642,18 @@ static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
 /// Textures given their host copy since [`make_waiting`] last ran.
 #[cfg(windows)]
 static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Lock-free mirror of `!MADE_LATE.is_empty()` so [`make_waiting`] skips
+/// locking on submissions with no newly-made textures.
+#[cfg(windows)]
+static HAS_MADE_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Title texture `resource` was given its host copy (called under that
 /// texture's own lock: nothing else is locked here).
 #[cfg(windows)]
 pub(crate) fn texture_made(resource: usize) {
-    MADE_LATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(resource);
+    let mut made = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
+    made.push(resource);
+    HAS_MADE_LATE.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// The slot at `handle` was written with a view of texture `resource`,
@@ -1585,7 +1686,14 @@ fn wait_for(resource: usize, handle: u64) {
 /// the thread that submits: a slot is read when a list runs.
 #[cfg(windows)]
 pub(crate) fn make_waiting() {
-    let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
+    if !HAS_MADE_LATE.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let made = {
+        let mut guard = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
+        HAS_MADE_LATE.store(false, std::sync::atomic::Ordering::Release);
+        std::mem::take(&mut *guard)
+    };
     for resource in made {
         let handles = WAITING
             .lock()
@@ -1666,7 +1774,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => placed_of_lockfree(i, generation),
+        PLACED => views_read().placed_of(i, generation),
         _ => None,
     }
 }
@@ -1730,56 +1838,6 @@ pub(crate) extern "system" fn create_uav(
     record(handle, view);
 }
 
-/// Copy only the fields of a placed resource description. Padding can differ
-/// between two views of the same texture and the caller may leave it unwritten.
-fn placed_resource_words(desc: *const [u32; 14]) -> Option<[u32; 14]> {
-    if desc.is_null() {
-        return None;
-    }
-    let src = desc.cast::<u32>();
-    let mut fields = [0; 14];
-    // SAFETY: the caller supplies a 56-byte ResourceDesc, possibly unaligned.
-    // Dimension occupies word 0. Alignment through Flags occupy words 2..13.
-    unsafe {
-        fields[0] = src.read_unaligned();
-        fields[2..13].copy_from_slice(&src.add(2).cast::<[u32; 11]>().read_unaligned());
-    }
-    Some(fields)
-}
-
-/// The words of a placed view's description with those its kind does not
-/// use set to zero. The first ten words are the PC's view description: for a
-/// shader resource view, the format, the dimension, the component mapping,
-/// a word of padding (the union that follows starts on 8 bytes) and the
-/// union's six words; for an unordered access view, the format, the
-/// dimension and the union's eight words. Each dimension uses only the head
-/// of the union, and the title leaves the rest unwritten: run vt-shapes saw
-/// 131,392 values in word 3 and 36,413 in word 9 of a million shapes, each
-/// a new shape for the same view. Words 10 and on (the address and the
-/// console's own fields) are kept; an unknown dimension keeps all.
-fn placed_view_words(desc: *const [u32; 16], unordered: bool) -> Option<[u32; 16]> {
-    let mut d = words(desc)?;
-    // Words of the union each dimension uses (D3D12_BUFFER_SRV and the like).
-    let (start, used) = if unordered {
-        // D3D12_UAV_DIMENSION: buffer, 1D, 1D array, 2D, 2D array, 2D MS,
-        // 2D MS array, 3D.
-        const USED: [usize; 9] = [0, 7, 1, 3, 2, 4, 0, 2, 3];
-        (2, USED.get(d[1] as usize).copied())
-    } else {
-        // D3D12_SRV_DIMENSION: buffer, 1D, 1D array, 2D, 2D array, 2D MS,
-        // 2D MS array, 3D, cube, cube array, acceleration structure.
-        const USED: [usize; 12] = [0, 5, 3, 5, 4, 6, 0, 2, 3, 3, 5, 2];
-        (4, USED.get(d[1] as usize).copied())
-    };
-    if let Some(used) = used.filter(|_| d[1] != 0) {
-        if !unordered {
-            d[3] = 0;
-        }
-        d[start + used..10].fill(0);
-    }
-    Some(d)
-}
-
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.
@@ -1789,7 +1847,8 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (placed_resource_words(resource), placed_view_words(desc, false)) {
+    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = normal_placed(false, resource, desc);
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -1800,9 +1859,87 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (placed_resource_words(resource), placed_view_words(desc, true)) {
+    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = normal_placed(true, resource, desc);
         record(handle, View::Placed(true, resource, desc));
     }
+}
+
+/// A placed view as the title gives it carries bytes no view reads: the
+/// padding of the resource description (words 1 and 13), of a shader
+/// resource view's description (word 3), and the union's words past the
+/// member of the view's dimension. The title leaves them as its stack held
+/// them, so nearly every view of placed memory was a shape of its own: run
+/// leak1 filled the 4,194,304 shapes the records can name in 20 minutes on
+/// the water, then made 5.6 million table entries that nothing lets go
+/// (3.3 GB), and the frame time doubled; the reported slow-down, white
+/// picture and stuttering sound after long play. Those bytes are cleared.
+/// A buffer view's first element is folded into its address and its
+/// buffer's width made the view's own length (the bytes it reads), so
+/// views of one ring of buffers at many offsets are one shape.
+/// `VICTORY_PLACED_NORMAL=0`: kept as the title gave them, as before.
+fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_NORMAL").is_none_or(|v| v != "0")) {
+        return (resource, desc);
+    }
+    resource[1] = 0;
+    resource[13] = 0;
+    // The union's first word, and the words of the dimension's member
+    // (unknown dimensions keep all of them).
+    let (start, used) = if unordered {
+        (2, match desc[1] {
+            1 => 7,
+            2 => 1,
+            3 => 3,
+            4 => 2,
+            5 => 4,
+            6 => 1,
+            7 => 2,
+            8 => 3,
+            _ => 8,
+        })
+    } else {
+        desc[3] = 0;
+        (4, match desc[1] {
+            1 => 5,
+            2 => 3,
+            3 => 5,
+            4 => 4,
+            5 => 6,
+            6 => 1,
+            7 => 2,
+            8 => 3,
+            9 => 3,
+            10 => 5,
+            11 => 2,
+            _ => 6,
+        })
+    };
+    for w in &mut desc[(start + used).min(10)..10] {
+        *w = 0;
+    }
+    // A buffer view of a buffer: its first element into its address.
+    if resource[0] == 1 && desc[1] == 1 {
+        let (count, stride, flags) = if unordered { (desc[4], desc[5], desc[8]) } else { (desc[6], desc[7], desc[8]) };
+        // (Raw: a flag of 1 in both kinds of view.)
+        let element = if stride > 0 {
+            u64::from(stride)
+        } else if flags & 1 != 0 {
+            4
+        } else {
+            crate::resource::element(desc[0]).map_or(0, |(bytes, _)| bytes)
+        };
+        if element > 0 {
+            let first = u64::from(desc[start]) | u64::from(desc[start + 1]) << 32;
+            let address = (u64::from(desc[10]) | u64::from(desc[11]) << 32).wrapping_add(first.wrapping_mul(element));
+            let len = u64::from(count) * element;
+            (desc[start], desc[start + 1]) = (0, 0);
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            (resource[4], resource[5]) = (len as u32, (len >> 32) as u32);
+        }
+    }
+    (resource, desc)
 }
 
 /// Device method.
@@ -1816,71 +1953,6 @@ pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], ha
 pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], handle: u64) {
     if let Some(desc) = words(desc) {
         record(handle, View::ConsoleSampler(desc));
-    }
-}
-
-/// Batched variant of [`mirror`] for contiguous destination ranges written
-/// by `CopyDescriptorsSimple`, holding `SHADER_HEAPS` once and batching queue writes.
-#[cfg(windows)]
-fn mirror_range(dst: u64, count: u32, step: u64) {
-    if count == 0 {
-        return;
-    }
-    if count == 1 {
-        mirror(dst);
-        return;
-    }
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut cur = dst;
-    let mut left = count;
-    while left > 0 {
-        let Some(&(_start, end, at)) = heaps
-            .iter()
-            .find(|&&(start, end, _)| (start..end).contains(&cur))
-        else {
-            // Not in any registered heap; check if any heap starts later inside this span.
-            let span_end = cur.saturating_add(u64::from(left) * step);
-            let next_start = heaps
-                .iter()
-                .filter(|&&(s, _, _)| s > cur && s < span_end)
-                .map(|&(s, _, _)| s)
-                .min();
-            let Some(next) = next_start else {
-                break;
-            };
-            let skip = ((next - cur).div_ceil(step)).min(u64::from(left)) as u32;
-            cur += u64::from(skip) * step;
-            left -= skip;
-            continue;
-        };
-        // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
-        // the `SHADER_HEAPS` lock we hold here.
-        let heap = unsafe { &*(at as *const Heap) };
-        let Some(first) = heap.index(cur) else {
-            break;
-        };
-        let n = (((end - cur) / step).max(1))
-            .min(u64::from(left))
-            .min(u64::from(heap.desc.count - first)) as u32;
-        if n == 0 {
-            break;
-        }
-        let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
-        match heap.host.get() {
-            None => pending.extend(first..first + n),
-            Some(host) => {
-                drop(pending);
-                if let Some(host) = host {
-                    host.with_batched_queue_writes(|| {
-                        for k in 0..n {
-                            host.mirror(first + k, cur + u64::from(k) * step, false);
-                        }
-                    });
-                }
-            }
-        }
-        cur += u64::from(n) * step;
-        left -= n;
     }
 }
 
@@ -2188,76 +2260,6 @@ mod tests {
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
     }
 
-    /// Two placed views alike but for the words their kind does not use
-    /// (the padding after the component mapping, the union's unused tail)
-    /// are one record; a used word still tells them apart.
-    #[test]
-    fn placed_views_ignore_unused_view_words() {
-        let mut slot = [0u32; 8];
-        let handle = slot.as_mut_ptr() as u64;
-        let null = std::ptr::null();
-        let resource = [1, 0, 0, 0, 0x4000, 0, 1, 0x10001, 0, 1, 0, 1, 0, 0];
-        // A structured buffer view: words 4-5 first element, 6 count, 7
-        // stride, 8 flags; 3 and 9 are not used.
-        let srv = [0, 1, 0x1688, 0, 16, 0, 64, 16, 0, 0, 0x1000, 0x6, 0, 0, 0, 0];
-        // An unordered buffer view: words 2-3 first element, 4 count, 5
-        // stride, 6-7 counter offset, 8 flags; 9 is not used.
-        let uav = [0, 1, 16, 0, 64, 16, 0, 0, 0, 0, 0x1000, 0x6, 0, 0, 0, 0];
-        for (unordered, create, desc, unused, used) in [
-            (false, create_placed_srv as extern "system" fn(_, _, _, _), srv, [3usize, 9], 6usize),
-            (true, create_placed_uav, uav, [9, 9], 4),
-        ] {
-            create(null, &resource, &desc, handle);
-            let first = slot;
-            assert_eq!(view(handle), Some(View::Placed(unordered, resource, desc)));
-            let mut noisy = desc;
-            for w in unused {
-                noisy[w] = 0xdead_beef;
-            }
-            create(null, &resource, &noisy, handle);
-            assert_eq!(slot, first, "unused words left out");
-            let mut other = desc;
-            other[used] += 1;
-            create(null, &resource, &other, handle);
-            assert_ne!(slot, first, "a used word counts");
-        }
-        // A 2D texture view uses four words of the union (4-7): 8 and 9 go.
-        let mut tex = [28, 4, 0x1688, 0x77, 0, 1, 0, 0, 0x55, 0x66, 0x2000, 0x6, 0, 0, 0, 0];
-        create_placed_srv(null, &resource, &tex, handle);
-        tex[3] = 0;
-        (tex[8], tex[9]) = (0, 0);
-        assert_eq!(view(handle), Some(View::Placed(false, resource, tex)));
-    }
-
-    #[test]
-    fn placed_views_share_resources_across_description_padding() {
-        let mut slot = [0u32; 8];
-        let handle = slot.as_mut_ptr() as u64;
-        let view_desc = [0u32; 16];
-        let null = std::ptr::null();
-        let mut resource = [3, 0, 0, 0, 8, 0, 8, 0x10001, 28, 1, 0, 0, 0, 0];
-        let expected = resource;
-        for (unordered, create) in [
-            (false, create_placed_srv as extern "system" fn(_, _, _, _)),
-            (true, create_placed_uav),
-        ] {
-            create(null, &expected, &view_desc, handle);
-            let first = slot;
-            resource[1] = 0xaaaa_aaaa;
-            resource[13] = 0xbbbb_bbbb;
-            create(null, &resource, &view_desc, handle);
-            assert_eq!(slot, first);
-            assert_eq!(
-                view(handle),
-                Some(View::Placed(unordered, expected, view_desc))
-            );
-            let mut other = resource;
-            other[12] = 4;
-            create(null, &other, &view_desc, handle);
-            assert_ne!(slot, first);
-        }
-    }
-
     #[test]
     fn views_survive_copies() {
         let null = std::ptr::null();
@@ -2314,53 +2316,48 @@ mod tests {
         assert_ne!(constant_words(0x1000, 1 << 14), constant_words(0x1000, 64));
     }
 
-    /// Entries of views no resource releases stay under their cap: the
-    /// oldest go stale, the newest still name their views, entries are
-    /// reused rather than added, and views of resources are never dropped.
-    #[test]
-    fn ownerless_entries_are_capped() {
-        let mut views = Views {
-            list: Vec::new(),
-            index: FastMap::default(),
-            by_resource: FastMap::default(),
-            free: Vec::new(),
-            shapes: Vec::new(),
-            shape_index: FastMap::default(),
-            ownerless: std::collections::VecDeque::new(),
-        };
-        let placed = |n: u32| View::Placed(false, [n; 14], [n; 16]);
-        let named = |views: &Views, words: [u32; 2], view: &View| {
-            views.list.get(words[0] as usize).is_some_and(|(v, g)| *g == words[1] && v == view)
-        };
-        let words: Vec<[u32; 2]> = (0..10).map(|n| views.entry_kept(placed(n), 4)).collect();
-        assert_eq!(views.index.len(), 4, "four kept");
-        assert!(views.list.len() <= 5, "entries reused, not added: {}", views.list.len());
-        for n in 0..6 {
-            assert!(!named(&views, words[n], &placed(n as u32)), "entry {n} stale");
-        }
-        for n in 6..10 {
-            assert!(named(&views, words[n], &placed(n as u32)), "entry {n} kept");
-        }
-        // The same view written again keeps its words.
-        assert_eq!(views.entry_kept(placed(9), 4), words[9]);
-        // A view of a resource is freed with the resource only.
-        let shader = View::Shader(0x1234, None);
-        let kept = views.entry_kept(shader.clone(), 4);
-        for n in 10..40 {
-            views.entry_kept(placed(n), 4);
-        }
-        assert!(named(&views, kept, &shader));
-        assert!(views.list.len() <= 6);
-        // 0 keeps them all.
-        for n in 40..60 {
-            views.entry_kept(placed(n), 0);
-        }
-        assert_eq!(views.index.len(), 1 + 4 + 20);
-    }
-
     /// The leak of run 65: a title that writes constant buffer views and
     /// views of placed memory at ever new addresses adds nothing to the
     /// table; one shape stands for all the placed views alike.
+    #[test]
+    fn buffer_views_differing_in_padding_and_offset_are_one_shape() {
+        if !inline() {
+            return;
+        }
+        let null = std::ptr::null();
+        let slots = [0u64; 4];
+        let at = slots.as_ptr() as u64;
+        // A raw buffer view of 17 dwords (format 0x27, raw flag), its
+        // resource 0x44 bytes wide; padding as a stack might leave it.
+        let resource = |junk: u32, width: u32| -> [u32; 14] {
+            [1, junk, 0, 0, width, 0, 1, 0x10001, 0, 1, 0, 1, 0, junk ^ 0x5a5a]
+        };
+        let view_desc = |junk: u32, first: u32, address: u64| -> [u32; 16] {
+            let mut d = [0u32; 16];
+            d[..10].copy_from_slice(&[0x27, 1, 0x1688, junk, first, 0, 17, 0, 1, junk.rotate_left(7)]);
+            (d[10], d[11]) = (address as u32, (address >> 32) as u32);
+            d[12] = 0x16;
+            d
+        };
+        let base = 0xd_7770_0000u64;
+        let kept: [u32; 14] = [1, 0, 0, 0, 17 * 4, 0, 1, 0x10001, 0, 1, 0, 1, 0, 0];
+        let mine = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == kept && s.2[0] == 0x27).count();
+        let mut seen = Vec::new();
+        for n in 0..500u32 {
+            // Other padding every time, other offsets into one ring.
+            create_placed_srv(null, &resource(n.wrapping_mul(0x9e37_79b9), 0x1_0000), &view_desc(n.wrapping_mul(0x85eb_ca6b), n % 7, base), at);
+            let Some(View::Placed(false, r, d)) = view(at) else { panic!("a placed view") };
+            // It reads the same bytes: from base + first * 4, 17 dwords.
+            assert_eq!(u64::from(d[10]) | u64::from(d[11]) << 32, base + u64::from(n % 7) * 4);
+            assert_eq!((d[4], d[5], d[6], r[4]), (0, 0, 17, 17 * 4));
+            assert_eq!((r[1], r[13], d[3], d[9]), (0, 0, 0, 0));
+            seen.push((r, d[..10].to_vec()));
+        }
+        seen.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        assert_eq!(seen.len(), 1, "one shape for the same buffer view");
+        assert_eq!(mine(), 1, "one shape kept");
+    }
+
     #[test]
     fn views_at_new_addresses_add_no_entries() {
         if !inline() {
@@ -2369,17 +2366,18 @@ mod tests {
         let null = std::ptr::null();
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
-        // A resource description and a view no other test uses; words 1 and
-        // 13 are the description's padding, which placed views keep as zero.
-        let resource: [u32; 14] = std::array::from_fn(|k| if k == 1 || k == 13 { 0 } else { 0x5ee0_0000 + k as u32 });
+        // A resource description and a view no other test uses.
+        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
+        // (As views are kept: their padding cleared, `normal_placed`.)
+        let kept = normal_placed(false, resource, desc).0;
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
-            View::Placed(_, r, _) => *r == resource,
+            View::Placed(_, r, _) => *r == kept,
             _ => false,
         };
         let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || SHAPE_INDEX.read().unwrap().keys().filter(|s| s.1 == resource).count();
+        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == kept).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
@@ -2387,18 +2385,21 @@ mod tests {
             let placed = 0xd_4940_0000 + n * 0x1_0000;
             (desc[10], desc[11]) = (placed as u32, (placed >> 32) as u32);
             create_placed_srv(null, &resource, &desc, at);
-            assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+            let (r, d) = normal_placed(false, resource, desc);
+            assert_eq!(view(at), Some(View::Placed(false, r, d)));
         }
         assert_eq!(entries(), 0, "no table entries");
         assert_eq!(shapes(), 1, "one shape for 20,000 placed views");
         // The same shape, unordered: another shape.
         create_placed_uav(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(true, resource, desc)));
+        let (r, d) = normal_placed(true, resource, desc);
+        assert_eq!(view(at), Some(View::Placed(true, r, d)));
         assert_eq!(shapes(), 2);
         // Placed memory past 1 TiB (not title memory) is a table entry.
         (desc[10], desc[11]) = (0, 0x100);
         create_placed_srv(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+        let (r, d) = normal_placed(false, resource, desc);
+        assert_eq!(view(at), Some(View::Placed(false, r, d)));
         assert_eq!(entries(), 1);
         // A record's words are the same for the same view (the host knows
         // a slot's view by them), and differ with the address.
@@ -2460,5 +2461,51 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod audit_regressions {
+    use super::*;
+    #[test]
+    fn audit_range_matches_individual_with_aliases() {
+        let memory = [0u64; 16];
+        let start = memory.as_ptr() as u64;
+        let register = |start, count| {
+            let h = Box::new(Heap {
+                object: Object::new(&FUNCTIONS),
+                desc: HeapDesc {
+                    kind: 0,
+                    count,
+                    flags: SHADER_VISIBLE,
+                    nodes: 0,
+                },
+                start,
+                memory: None,
+                host: Default::default(),
+                pending: Default::default(),
+                written: None,
+            });
+            SHADER_HEAPS.write().unwrap().push((
+                start,
+                start + u64::from(count) * 32,
+                &*h as *const Heap as usize,
+            ));
+            h
+        };
+        let earlier = register(start + 32, 1);
+        let later = register(start, 3);
+        for i in 0..3 {
+            mirror(start + i * 32);
+        }
+        let take = || {
+            (
+                std::mem::take(&mut *earlier.pending.lock().unwrap()),
+                std::mem::take(&mut *later.pending.lock().unwrap()),
+            )
+        };
+        let expected = take();
+        mirror_range(start, 3, 32);
+        assert_eq!(take(), expected);
     }
 }

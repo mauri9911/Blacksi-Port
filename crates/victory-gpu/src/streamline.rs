@@ -79,6 +79,15 @@ pub struct Asked {
     /// our swap chain is Streamline's proxy of it, so that Streamline sees
     /// the presents (its bookkeeping per frame).
     pub present_hook: bool,
+    /// `VICTORY_FSR_FRAMEGEN=1`: AMD FSR 3 frame generation where DLSS Frame
+    /// Generation does not run ([`fsr`]), from `fidelityfx_dir`
+    /// (`VICTORY_FIDELITYFX_DIR`).
+    pub fsr_framegen: bool,
+    pub fidelityfx_dir: PathBuf,
+    /// The Series S profile (`VICTORY_CONSOLE=series-s`, set by the runner). Without DLSS the
+    /// title's own FidelityFX upscales, made for the Series S sizes only: FSR 3 frame generation,
+    /// which needs that upscaling, runs on Series X with DLSS only.
+    pub series_s: bool,
 }
 
 impl Asked {
@@ -87,12 +96,13 @@ impl Asked {
         let var = |name: &str| std::env::var(name).ok();
         let on = |name: &str| var(name).is_some_and(|v| v.trim() == "1");
         let framegen = on("VICTORY_FRAMEGEN");
+        let fsr_framegen = fsr::asked_from_env();
         let mode = match var("VICTORY_DLSS_MODE") {
             Some(name) => Mode::from_name(&name).ok_or_else(|| {
                 format!("VICTORY_DLSS_MODE={name}: not one of dlaa, quality, balanced, performance, ultraperformance")
             })?,
             // Frame generation alone keeps the scene at the output's size.
-            None if framegen && !on("VICTORY_DLSS") => Mode::Dlaa,
+            None if (framegen || fsr_framegen) && !on("VICTORY_DLSS") => Mode::Dlaa,
             None => Mode::Quality,
         };
         let preset = match var("VICTORY_DLSS_PRESET") {
@@ -112,6 +122,9 @@ impl Asked {
             log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
             hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
             present_hook: on("VICTORY_STREAMLINE_PRESENT"),
+            fsr_framegen,
+            fidelityfx_dir: fsr::dir_from_env(),
+            series_s: crate::console::current() == crate::console::Console::SeriesS,
         })
     }
 
@@ -126,6 +139,9 @@ impl Asked {
 pub struct Available {
     pub dlss: bool,
     pub framegen: bool,
+    /// AMD's DLLs for FSR 3 frame generation are in (it runs if DLSS Frame
+    /// Generation does not).
+    pub fsr_framegen: bool,
 }
 
 /// One upscaling the title asked for: a FidelityFX `ffxDispatch` of an
@@ -173,6 +189,9 @@ macro_rules! once {
         ONCE.call_once(|| tracing::$level!($($arg)*));
     }};
 }
+
+pub(crate) mod fg_rect;
+pub(crate) mod fsr;
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
 
@@ -259,10 +278,8 @@ struct Calls {
     optimal: Vec<([u32; 2], u32, Option<[u32; 2]>)>,
     /// The mode, sizes and preset the last options named.
     last: Option<(u32, [u32; 2], [u32; 2])>,
-    /// Frame generation: on, the frames for each rendered one last asked of it (0 off),
-    /// and the frame whose simulation began.
+    /// Frame generation: on, and the frame whose simulation began.
     framegen_on: bool,
-    framegen_times: u32,
     simulating: Option<u32>,
 }
 
@@ -270,12 +287,135 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
     optimal: Vec::new(),
     last: None,
     framegen_on: false,
-    framegen_times: 0,
     simulating: None,
 });
 
 fn calls() -> std::sync::MutexGuard<'static, Calls> {
     CALLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Latency markers set where the title does what they name
+/// (`VICTORY_FRAMEGEN_MARKERS`, on unless `0`), for frame generation's and
+/// Reflex's pacing: the simulation begins when the title's frame does (its
+/// wait for the frame's tick returns), it ends and the render submission
+/// begins at the title's first submission after its last present, and the
+/// submission ends at its present. Off, or where one was not seen, the
+/// marker is set at our present of the frame, as all four were before: the
+/// title's thread had then gone on for most of a frame, and our present
+/// runs on the line's thread after its submissions.
+///
+/// A frame is its present's number ([`crate::queue`]): the title's next
+/// present is the frame its markers are set for.
+fn title_markers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_MARKERS").is_none_or(|v| v != "0"))
+}
+
+/// Of [`MARKED`], by the marker they keep.
+const M_SIMULATION_START: usize = 0;
+const M_SIMULATION_END: usize = 1;
+const M_RENDER_SUBMIT_START: usize = 2;
+const M_RENDER_SUBMIT_END: usize = 3;
+
+/// The frames each marker of the title's ([`title_markers`]) was set for, the
+/// last [`RING`] of them by frame: the title runs a frame or two ahead of our
+/// present on the line's thread, which looks its frame up here.
+const RING: usize = 8;
+static MARKED: [[std::sync::atomic::AtomicU32; RING]; 4] =
+    [const { [const { std::sync::atomic::AtomicU32::new(0) }; RING] }; 4];
+
+fn marked(slot: usize, frame: u32) -> bool {
+    MARKED[slot][frame as usize % RING].load(Relaxed) == frame
+}
+
+/// Since the last frame-rate line: markers of the end of the simulation and
+/// of the render submission set at our present for want of the title's, and
+/// all of them.
+static TITLE_MARKERS_MISSED: AtomicU64 = AtomicU64::new(0);
+/// Since the last frame-rate line: upscalings by DLSS whose jitter was not
+/// zero.
+static JITTERED: AtomicU64 = AtomicU64::new(0);
+static TITLE_MARKERS_ALL: AtomicU64 = AtomicU64::new(0);
+
+/// Frames frame generation makes for each rendered one, as asked for when it
+/// was switched on last ([`frames_to_generate`]).
+static FG_FRAMES_ASKED: AtomicU32 = AtomicU32::new(0);
+
+/// Frame generation is to be switched on again with more generated frames:
+/// when it was switched on, the most it could make was not known yet
+/// (`slDLSSGGetState` said 1 before the feature had run), and a later state
+/// says more, up to what `VICTORY_FRAMEGEN_FRAMES` asks. Without this, 3x or
+/// 4x picked in the launcher while frame generation had been off gave 2x
+/// (user report, 2026-11-28: it only applied when chosen with the game open
+/// and restarted).
+static FG_RAISE: AtomicBool = AtomicBool::new(false);
+
+/// Frames shown for each rendered one with frame generation
+/// (`VICTORY_FRAMEGEN_FRAMES`, 2 to 4; 2 when unset): 3 and 4 are DLSS
+/// Multi Frame Generation, which RTX 50 cards offer. Asked for as frames to
+/// generate (one less), and no more than frame generation says it can.
+fn frames_to_generate(most: u32) -> u32 {
+    static SHOWN: OnceLock<u32> = OnceLock::new();
+    let shown = *SHOWN.get_or_init(|| {
+        let shown = std::env::var("VICTORY_FRAMEGEN_FRAMES").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(2);
+        if !(2..=4).contains(&shown) {
+            tracing::warn!(shown, "VICTORY_FRAMEGEN_FRAMES: 2, 3 or 4 frames shown for each rendered one; 2 is taken");
+            return 2;
+        }
+        shown
+    });
+    (shown - 1).min(most.max(1))
+}
+
+/// Sets `marker` for `frame` on the title's thread unless it is set for that
+/// frame already; whether it is set now (or was).
+fn mark_title(slot: usize, marker: u32, frame: u32) -> bool {
+    if !title_markers() || !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
+        return false;
+    }
+    if marked(slot, frame) {
+        return true;
+    }
+    let (Some(sl), Some(set)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.pcl_set_marker)) else {
+        return false;
+    };
+    let Some(token) = frame_token(sl, frame) else {
+        return false;
+    };
+    let began = std::time::Instant::now();
+    // SAFETY: a marker for a token of ours.
+    unsafe { set(marker, token) };
+    spent(T_MARKERS, began);
+    MARKED[slot][frame as usize % RING].store(frame, Relaxed);
+    true
+}
+
+/// The title's frame begins: its simulation does, for its next present
+/// (`presented`: the presents so far).
+pub(crate) fn title_frame_begins(presented: u64) {
+    mark_title(M_SIMULATION_START, abi::SIMULATION_START, presented.wrapping_add(1) as u32);
+}
+
+/// The title submits lists: at the first since its last present its
+/// simulation ends and the frame's render submission begins.
+pub(crate) fn title_submits(presented: u64) {
+    let frame = presented.wrapping_add(1) as u32;
+    if marked(M_RENDER_SUBMIT_START, frame) {
+        return;
+    }
+    // (In order: the simulation's start first, if the frame's begin was not
+    // seen.)
+    mark_title(M_SIMULATION_START, abi::SIMULATION_START, frame);
+    mark_title(M_SIMULATION_END, abi::SIMULATION_END, frame);
+    mark_title(M_RENDER_SUBMIT_START, abi::RENDER_SUBMIT_START, frame);
+}
+
+/// The title presents frame `frame`: its render submission ends.
+pub(crate) fn title_presents(frame: u64) {
+    let frame = frame as u32;
+    if marked(M_RENDER_SUBMIT_START, frame) {
+        mark_title(M_RENDER_SUBMIT_END, abi::RENDER_SUBMIT_END, frame);
+    }
 }
 
 // Counters since the last frame-rate line: upscalings done by DLSS, failed,
@@ -302,19 +442,31 @@ static CHECKING: AtomicBool = AtomicBool::new(false);
 /// title's imports are bound. Fails soft: what is not there is logged and
 /// left off.
 pub fn init(asked: &Asked) -> Available {
-    if !asked.any() {
-        return Available::default();
-    }
-    match load_and_init(asked, true) {
-        Ok(available) => available,
-        Err(why) => {
-            tracing::warn!(
-                folder = %asked.dir.display(),
-                "Streamline: {why}; DLSS and frame generation stay off, the title's own upscaling and our present run"
-            );
-            Available::default()
+    let available = if !asked.any() {
+        Available::default()
+    } else {
+        match load_and_init(asked, true) {
+            Ok(available) => available,
+            Err(why) => {
+                tracing::warn!(
+                    folder = %asked.dir.display(),
+                    "Streamline: {why}; DLSS and frame generation stay off, the title's own upscaling and our present run"
+                );
+                Available::default()
+            }
         }
+    };
+    // FSR 3 frame generation needs the title's upscaling to run: on Series X that is DLSS's (the
+    // title's own FidelityFX takes the Series S sizes only). DLAA is no upscaling of the title's
+    // (VIctory-NVIDIA 2c28b27d): the scene at the output's size gives no upscale to take inputs from.
+    let fsr_needs_dlss = asked.fsr_framegen && !asked.series_s && (!available.dlss || asked.mode == Mode::Dlaa);
+    if fsr_needs_dlss {
+        tracing::warn!(
+            "FSR 3 frame generation stays off: on Series X it needs DLSS upscaling (Quality, Balanced or Performance, not DLAA), which is off or did not start"
+        );
     }
+    let fsr_framegen = asked.fsr_framegen && !fsr_needs_dlss && fsr::init(&asked.fidelityfx_dir);
+    Available { fsr_framegen, ..available }
 }
 
 fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String> {
@@ -401,7 +553,7 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
         "Streamline loaded (manual hooking, no downloads)"
     );
     let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen });
-    Ok(Available { dlss, framegen })
+    Ok(Available { dlss, framegen, fsr_framegen: false })
 }
 
 /// Logs whether a feature is supported, with its requirements; whether it is.
@@ -565,7 +717,7 @@ fn load(path: &Path) -> Result<Sl, String> {
 /// Whether the title's FidelityFX calls are to be served (DLSS or frame
 /// generation is on): `victory_hle` then puts its own in front of them.
 pub fn serving() -> bool {
-    PLAN.get().is_some_and(|p| p.dlss || p.framegen)
+    PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting()
 }
 
 /// Whether DLSS is to take the title's upscale dispatches (`VICTORY_DLSS=1`
@@ -786,13 +938,16 @@ fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
 /// its inputs are noted there for the present); the title's own runs
 /// otherwise.
 pub fn upscale(up: &Upscale) -> Taken {
-    let Some(plan) = PLAN.get() else {
-        return Taken::No("Streamline is not loaded");
-    };
-    let dlss = plan.dlss && DLSS_READY.load(Acquire);
-    let framegen = plan.framegen && FG_READY.load(Acquire);
+    let plan = PLAN.get();
+    let dlss = plan.is_some_and(|p| p.dlss) && DLSS_READY.load(Acquire);
+    // (FSR 3 frame generation reads the same inputs at the present.)
+    let framegen = plan.is_some_and(|p| p.framegen) && FG_READY.load(Acquire) || fsr::noting();
     if !dlss && !framegen {
-        return Taken::No("Streamline has no device yet, or its features did not start");
+        return Taken::No(if plan.is_none() {
+            "Streamline is not loaded"
+        } else {
+            "Streamline has no device yet, or its features did not start"
+        });
     }
     if [COLOUR, DEPTH, MOTION, OUTPUT].iter().any(|&i| up.resources[i].0.is_null()) {
         return Taken::No("a required texture (colour, depth, motion vectors, output) is missing");
@@ -861,7 +1016,7 @@ fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
     };
     let mut pending = pending();
     pending.retain(|n| id.saturating_sub(n.id) < 16);
-    pending.push(Noted { id, depth: Source::Host(depth), motion: Source::Host(motion), camera: up.camera });
+    pending.push(Noted { id, depth: Source::Host(depth), motion: Source::Host(motion), camera: up.camera, frame_ms: up.frame_ms });
     drop(pending);
     host.mark_upscale(id);
 }
@@ -872,6 +1027,25 @@ struct Noted {
     depth: Source,
     motion: Source,
     camera: plan::Camera,
+    frame_ms: f32,
+}
+
+/// What FSR 3 frame generation reads at a present ([`fresh_inputs`]): depth
+/// and motion vectors with the D3D12 states they are in then.
+pub(crate) struct Inputs {
+    pub(crate) depth: (ID3D12Resource, u32),
+    pub(crate) motion: (ID3D12Resource, u32),
+    pub(crate) camera: plan::Camera,
+    pub(crate) frame_ms: f32,
+}
+
+/// The latest upscaling submitted since the last present that took one, if
+/// any (and from now on the last taken).
+pub(crate) fn fresh_inputs() -> Option<Inputs> {
+    let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+    let n = latest.as_ref().filter(|n| n.id > PRESENTED_ID.load(Relaxed))?;
+    PRESENTED_ID.store(n.id, Relaxed);
+    Some(Inputs { depth: n.depth.current(), motion: n.motion.current(), camera: n.camera, frame_ms: n.frame_ms })
 }
 
 /// A texture frame generation reads at the present, and the state it is in
@@ -884,6 +1058,13 @@ enum Source {
 }
 
 impl Source {
+    fn current(&self) -> (ID3D12Resource, u32) {
+        match self {
+            Source::Host(t) => (t.texture.clone(), t.state.load(Relaxed)),
+            Source::Fixed(t, state) => (t.clone(), *state),
+        }
+    }
+
     fn tagged(&self) -> abi::Resource {
         match self {
             Source::Host(t) => abi::Resource::texture(t.texture.as_raw(), t.state.load(Relaxed)),
@@ -1068,6 +1249,10 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
     if code != 0 {
         return Err(format!("slSetConstants: {} ({code})", abi::result_name(code)));
+    }
+    // (DLSS adds detail from frame to frame only out of a jittered scene.)
+    if constants.jitter_offset != [0.0, 0.0] {
+        JITTERED.fetch_add(1, Relaxed);
     }
     let kinds = [
         (COLOUR, abi::BUFFER_SCALING_INPUT_COLOR, camera.render),
@@ -1372,13 +1557,23 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         spent(T_MARKERS, began);
     };
     let mut calls = calls();
-    if calls.simulating != Some(frame) {
+    // Those the title's threads did not set ([`title_markers`]), here.
+    let set = |slot: usize| title_markers() && marked(slot, frame);
+    if calls.simulating != Some(frame) && !set(M_SIMULATION_START) {
         mark(abi::SIMULATION_START);
     }
     calls.simulating = None;
-    mark(abi::SIMULATION_END);
-    mark(abi::RENDER_SUBMIT_START);
-    mark(abi::RENDER_SUBMIT_END);
+    for (slot, marker) in [
+        (M_SIMULATION_END, abi::SIMULATION_END),
+        (M_RENDER_SUBMIT_START, abi::RENDER_SUBMIT_START),
+        (M_RENDER_SUBMIT_END, abi::RENDER_SUBMIT_END),
+    ] {
+        if !set(slot) {
+            mark(marker);
+            TITLE_MARKERS_MISSED.fetch_add(1, Relaxed);
+        }
+    }
+    TITLE_MARKERS_ALL.fetch_add(3, Relaxed);
     let fresh = {
         let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
         latest
@@ -1458,26 +1653,29 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         }
         false
     };
-    let wanted = framegen_wanted();
-    let on = on && wanted != 0;
-    let times = if on { wanted } else { 0 };
-    if on != calls.framegen_on || times != calls.framegen_times {
+    // (Switched on again with more generated frames: [`FG_RAISE`].)
+    let raise = on && calls.framegen_on && FG_RAISE.swap(false, Relaxed);
+    if on != calls.framegen_on || raise {
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
-        let mut generated = wanted.max(2) - 1;
-        if on
-            && generated > 1
-            && let Some(get_state) = functions.dlssg_get_state
-        {
-            let mut state = abi::DlssgState::default();
-            // SAFETY: a structure to fill, no options.
-            let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-            let most = if code == 0 { state.num_frames_to_generate_max.max(1) } else { 1 };
-            if generated > most {
-                tracing::warn!(asked = generated + 1, given = most + 1, "DLSS Frame Generation: more frames asked than this card generates");
-                generated = most;
+        if on {
+            // How many it can make (1 without Multi Frame Generation).
+            let mut most = 1;
+            if let Some(get_state) = functions.dlssg_get_state {
+                let mut state = abi::DlssgState::default();
+                // SAFETY: a structure to fill, no options.
+                if unsafe { get_state(&viewport, &mut state, std::ptr::null()) } == 0 {
+                    most = state.num_frames_to_generate_max.max(1);
+                }
+            }
+            options.num_frames_to_generate = frames_to_generate(most);
+            if FG_FRAMES_ASKED.swap(options.num_frames_to_generate, Relaxed) != options.num_frames_to_generate {
+                tracing::info!(
+                    generated = options.num_frames_to_generate,
+                    most,
+                    "DLSS Frame Generation: frames generated for each rendered one (VICTORY_FRAMEGEN_FRAMES)"
+                );
             }
         }
-        options.num_frames_to_generate = generated;
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         options.num_back_buffers = 2;
         options.color_width = planes.size[0];
@@ -1485,16 +1683,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         options.on_error_callback = Some(present_error);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
-        tracing::info!(frame, on, times = generated + 1, code, result = abi::result_name(code), "DLSS Frame Generation switched");
-        if code == 39 {
-            tracing::warn!(times = generated + 1, "DLSS Frame Generation is on with the card's memory past its budget: frames may come unevenly");
-        }
-        if code == 0 || code == 39 {
+        tracing::info!(frame, on, raise, code, result = abi::result_name(code), "DLSS Frame Generation switched");
+        if code == 0 {
             calls.framegen_on = on;
-            calls.framegen_times = times;
-            if !on {
-                FG_PER.store(1, Relaxed);
-            }
         }
     }
     if calls.framegen_on {
@@ -1562,33 +1753,6 @@ unsafe extern "C" fn present_error(error: *const i32) {
     once!(warn, hresult = format_args!("{:#x}", code as u32), "DLSS Frame Generation: a present failed");
 }
 
-/// Frames shown for each one rendered with frame generation on:
-/// `VICTORY_FRAMEGEN_X=2..6` (2 unless set); 0 off.
-fn framegen_times() -> u32 {
-    static TIMES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *TIMES.get_or_init(|| {
-        std::env::var("VICTORY_FRAMEGEN_X")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .map_or(2, |n| if n == 0 { 0 } else { n.clamp(2, 6) })
-    })
-}
-
-static FG_WANTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
-static FG_PER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-
-fn framegen_wanted() -> u32 {
-    match FG_WANTED.load(Relaxed) {
-        u32::MAX => framegen_times(),
-        n => n,
-    }
-}
-
-/// Frames shown for each one rendered (1 without frame generation).
-pub(crate) fn shown_per_frame() -> u32 {
-    FG_PER.load(Relaxed).max(1)
-}
-
 /// After our swap chain's Present: the frame's last marker, the next
 /// frame's first, and what frame generation reports.
 pub(crate) fn present_ends(presenting: Option<Presenting>) {
@@ -1599,7 +1763,11 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
     // SAFETY: a marker for this frame's token.
     unsafe { marker(abi::PRESENT_END, token) };
     let mut calls = calls();
-    if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
+    // (With the title's markers its frame's begin sets the next one's, unless
+    // it began already: then the present of this one is too late for it.)
+    if !title_markers()
+        && let Some(next) = frame_token(sl, frame.wrapping_add(1))
+    {
         // SAFETY: as above, for the next frame.
         unsafe { marker(abi::SIMULATION_START, next) };
         calls.simulating = Some(frame.wrapping_add(1));
@@ -1613,9 +1781,14 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
         let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
         spent(T_STATE, asked);
         if code == 0 {
-            FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+            // More generated frames possible than were asked for when it was
+            // switched on, and more wanted: asked for at the next present.
+            let generating = FG_FRAMES_ASKED.load(Relaxed);
+            if generating > 0 && generating < frames_to_generate(u32::MAX) && state.num_frames_to_generate_max > generating {
+                FG_RAISE.store(true, Relaxed);
+            }
             let before = FG_STATUS.swap(state.status, Relaxed);
             if state.status != before {
                 tracing::warn!(
@@ -1642,8 +1815,6 @@ pub(crate) fn resizing() {
         // SAFETY: filled options.
         unsafe { set_options(&viewport, &options) };
         calls.framegen_on = false;
-        calls.framegen_times = 0;
-        FG_PER.store(1, Relaxed);
     }
 }
 
@@ -1838,6 +2009,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                 depth: Source::Fixed(depth.clone(), SHADER_READ),
                 motion: Source::Fixed(motion.clone(), SHADER_READ),
                 camera,
+                frame_ms: 16.7,
             });
             if let Some(copy) = &copy {
                 lock(&HUD_SUBMITTED).push(Copied { id: frame, target: base.as_raw() as usize, texture: copy.clone() });
@@ -1899,22 +2071,34 @@ fn texture(
 
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
+    if let Some((on, off, failed, hudless)) = fsr::line_counts() {
+        tracing::info!(
+            "FSR 3 frame generation: {on} presents with it on ({hudless} with the colour without the interface), {off} off, {failed} prepare dispatches failed"
+        );
+    }
     let Some(plan) = PLAN.get() else { return };
     let [done, failed, forwarded, on, off, shown] =
         [&EVALUATED, &FAILED, &FORWARDED, &FG_ON, &FG_OFF, &FG_SHOWN].map(|c| c.swap(0, Relaxed));
     if plan.dlss || forwarded > 0 {
         tracing::info!(
-            "DLSS per frame: {:.2} upscalings by DLSS, {:.2} failed, {:.2} left to the title's FidelityFX ({} by DLSS so far)",
+            "DLSS per frame: {:.2} upscalings by DLSS ({:.2} of them with the scene jittered), {:.2} failed, {:.2} left to the \
+             title's FidelityFX ({} by DLSS so far)",
             done as f64 / frames,
+            JITTERED.swap(0, Relaxed) as f64 / frames,
             failed as f64 / frames,
             forwarded as f64 / frames,
             EVALUATED_ALL.load(Relaxed)
         );
     }
     if plan.framegen {
+        let (missed, all) = (TITLE_MARKERS_MISSED.swap(0, Relaxed), TITLE_MARKERS_ALL.swap(0, Relaxed));
         tracing::info!(
-            "DLSS Frame Generation: {on} presents with it on, {off} off, {shown} frames shown by it (status {:#x}){}",
+            "DLSS Frame Generation: {on} presents with it on, {off} off, {shown} frames shown by it (status {:#x}, {} generated \
+             a frame asked); latency markers set where the title does it: {} of {all} (VICTORY_FRAMEGEN_MARKERS={}){}",
             FG_STATUS.load(Relaxed),
+            FG_FRAMES_ASKED.load(Relaxed),
+            all - missed.min(all),
+            u8::from(title_markers()),
             if FG_READY.load(Relaxed) && SWAP_CHAIN_PROXIED.load(Relaxed) { "" } else { "; not running (see above)" }
         );
         // Where the time of a frame goes in Streamline's calls.

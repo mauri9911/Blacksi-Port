@@ -60,8 +60,6 @@ pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std
         let _aside = crate::timeline::span("beside: the heap's views");
         let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_default();
         told.found(found);
-        // Run periodic hole probe after waking HostList::close so it never blocks list close.
-        crate::watch::look_at_holes();
     });
     let thread = THREAD.get_or_init(|| {
         let (send, jobs) = std::sync::mpsc::channel::<Job>();
@@ -69,12 +67,7 @@ pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std
             .name("victory-aside".into())
             .spawn(move || {
                 crate::cores::keep_on_fast_cores("victory-aside");
-                // (The submitting thread waits for its pass at the lists' close.)
-                let mut priority = crate::cores::Priority::new();
-                jobs.into_iter().for_each(|job| {
-                    priority.keep();
-                    job()
-                })
+                jobs.into_iter().for_each(|job| job())
             })
             .ok()
             .map(|_| Mutex::new(send))

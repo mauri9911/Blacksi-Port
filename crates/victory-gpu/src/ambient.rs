@@ -460,24 +460,23 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    if (any(isnan(found)) || any(isinf(found)) || any(found < 0.0)) found = 0.0;
     float3 was = unpack(light[p]);
-    // Drop uninitialized screen-probe garbage before clamping:
-    // - Magenta/violet/purple foliage & deep-blue (tightened so purple vegetation
-    //   never survives even without VICTORY_AMBIENT_ONCE)
-    // - Acid green & electric cyan (VIctory-NVIDIA#48 / El1xr#129)
-    if (was.g < 0.72 * min(was.r, was.b) && max(was.r, was.b) > 0.01) was = 0.0;
-    if (was.b > 1.8 * was.g && was.b > was.r && was.b > 0.01) was = 0.0;
-    if (was.g > 2.2 * max(was.r, was.b) && was.g > 0.01) was = 0.0;
-    if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.01) was = 0.0;
+    if (any(isnan(was)) || any(isinf(was)) || any(was < 0.0)) was = 0.0;
+    // Magenta/violet garbage the probes' memory held (green far under red and
+    // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
+    // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
+    // sheet of paper in the prison cell; not an AMD-only fault.
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    // And the bluer kind of it (blue over 2.5x green and over red): left as
+    // a faint violet by the line above. The sky's light keeps green above
+    // 0.4x blue, sunsets keep blue low, so neither is touched.
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
-    // Reject residual off-hue probe patches (tightened hue check, keeps `found` shadows intact).
-    float3 hue_was = was / max(dot(was, LUMA), 1e-6);
-    float3 hue_now = found / max(dot(found, LUMA), 1e-6);
-    was *= saturate((0.95 - length(hue_was - hue_now)) / 0.35);
     float3 now = max(was, found);
     light[p] = pack(now);
     if (once > 0.0) {

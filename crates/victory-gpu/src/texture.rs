@@ -110,7 +110,35 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// Linear planes the CPU writes ([`Staging::movie_plane`]): the digest of
+    /// the memory at the last asking ([`Staging::plane_unchanged`]), the frame
+    /// of that asking and what it found, how many askings in a row found it
+    /// changed, and the frame until which it is taken as changing unasked.
+    plane: Option<Digest>,
+    plane_frame: u64,
+    plane_same: bool,
+    plane_changes: u32,
+    plane_trust_until: u64,
 }
+
+/// Whether a linear plane the CPU writes is uploaded again only when its
+/// memory changed (`VICTORY_PLANE_SAME=0`: by every list that uses it, every
+/// frame, as before).
+///
+/// Every single-level linear R8 texture counts as such a plane (a video's
+/// frames are), and each list that used one filled an upload buffer with all
+/// of it when it was submitted, changed or not: in the profile of run
+/// opt3-prof2 (a world cutscene, no video) a fifth of the submitting thread's
+/// samples were `fill_plane`, and the frame line had 19 ms and 25 MB of
+/// textures a frame.
+fn plane_same() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_SAME").is_none_or(|v| v != "0"))
+}
+
+/// Since the start: uploads of such planes recorded, uploads left out as the
+/// memory was what the last asking found, and their bytes.
+static PLANES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Frames a guarded texture is hashed at every check from its first check,
 /// and after the hash found a change the guard did not see.
@@ -139,9 +167,7 @@ unsafe impl Send for Staging {}
 // SAFETY: as above.
 unsafe impl Sync for Staging {}
 
-static STAGING: std::sync::RwLock<
-    Option<HashMap<usize, Arc<Staging>, std::hash::BuildHasherDefault<crate::host::AddressHash>>>,
-> = std::sync::RwLock::new(None);
+static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
@@ -513,7 +539,7 @@ impl Drop for Staging {
 pub(crate) fn memory() -> [u64; 3] {
     use std::sync::atomic::Ordering::Relaxed;
     let kept = STAGING
-        .read()
+        .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map_or(0, |map| map.len() as u64);
@@ -540,7 +566,7 @@ pub(crate) fn let_go() -> [u64; 2] {
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let mut map = STAGING.write().unwrap_or_else(|e| e.into_inner());
+    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(map) = map.as_mut() else {
         return;
     };
@@ -648,7 +674,7 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
 
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
-    let mut map = STAGING.write().unwrap_or_else(|e| e.into_inner());
+    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
     }
@@ -848,6 +874,22 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         let footprint = staging.footprints[0].Footprint;
         let pitch = footprint.RowPitch as usize;
         let bytes = pitch * staging.rows[0] as usize;
+        // Its memory is what it was when a list last recorded its upload:
+        // the host copy holds these bytes.
+        if plane_same() && staging.uploaded.load(Relaxed) && staging.plane_unchanged() {
+            let n = PLANES[1].fetch_add(1, Relaxed) + 1;
+            PLANES[2].fetch_add(bytes as u64, Relaxed);
+            if n == 1 || n.is_multiple_of(20_000) {
+                tracing::info!(
+                    left_out = n,
+                    mb = PLANES[2].load(Relaxed) >> 20,
+                    uploaded = PLANES[0].load(Relaxed),
+                    "linear planes the CPU writes: uploads left out as their memory had not changed (VICTORY_PLANE_SAME=0: all made)"
+                );
+            }
+            return;
+        }
+        PLANES[0].fetch_add(1, Relaxed);
         let plane = staging.clone();
         let Some(source) = list.plane_upload(bytes as u64, (at, len), move |dst| {
             fill_plane(&plane.layout, at, len, dst, bytes, pitch);
@@ -1074,7 +1116,8 @@ fn record_upload(
     const COPY_DEST: u32 = 0x400;
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.
-    if crate::pool::on() && !staging.uploaded.load(Relaxed) {
+    // (Not one in the PC's memory: `crate::host::in_card_heap`.)
+    if crate::pool::on() && !staging.uploaded.load(Relaxed) && crate::host::in_card_heap(texture) {
         let aliasing = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -1151,15 +1194,31 @@ fn fill_plane(
     bytes: usize,
     pitch: usize,
 ) {
-    let _pin = crate::watch::title_memory_reading();
     // SAFETY: the list owns this full upload allocation until its GPU work completes.
     let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, bytes) };
     let mip = &layout.mips[0];
-    if mip.offset == 0
-        && mip.pitch as usize * layout.desc.element_bytes as usize == pitch
-        && bytes <= len
-        && crate::host::read_into(at as *const _, out)
-    {
+    let straight = mip.offset == 0 && mip.pitch as usize * layout.desc.element_bytes as usize == pitch && bytes <= len;
+    // First without the runtime's lock on its mappings: a read that has
+    // every page is the plane's bytes whether a mapping changes meanwhile
+    // or not (a page that stays shows the same memory after the change), and
+    // one that misses a page fails and is made again below, with the lock.
+    // The submitting thread waited for that lock here behind the title's
+    // XMemMapPhysicalPages, 85 to 375 calls a frame while a scene streams in:
+    // 19 waits and 4.9 ms a frame (timeline opt8 tl.70).
+    // `VICTORY_PLANE_PIN=1`: always with the lock, as before.
+    static PIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*PIN.get_or_init(|| std::env::var_os("VICTORY_PLANE_PIN").is_some_and(|v| v == "1")) {
+        let read = if straight {
+            crate::host::read_into(at as *const _, out)
+        } else {
+            with_read(len, |read| crate::host::read_into(at as *const _, read) && layout.detile(read, 0, 0, out, pitch, bytes).is_ok())
+        };
+        if read {
+            return;
+        }
+    }
+    let _pin = crate::watch::title_memory_reading();
+    if straight && crate::host::read_into(at as *const _, out) {
         return;
     }
     with_read(len, |read| {
@@ -1431,6 +1490,41 @@ impl Staging {
             && self.footprints.len() == 1
             && self.footprints[0].Offset == 0
             && self.footprints[0].Footprint.Format == DXGI_FORMAT_R8_UNORM
+    }
+
+    /// Whether a linear plane's memory ([`Staging::movie_plane`]) is what the
+    /// asking before this one found, of an earlier frame ([`plane_same`]).
+    /// Asked once a frame: every list of the frame gets that answer, so a
+    /// plane that changes is uploaded by each list that uses it, as before.
+    /// One that changed at four askings in a row is a video: taken as
+    /// changing for the next 30 frames without reading it.
+    fn plane_unchanged(&self) -> bool {
+        const VIDEO: u32 = 4;
+        const TRUST: u64 = 30;
+        let frame = crate::frame::current();
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if frame < last.plane_trust_until {
+            return false;
+        }
+        if last.plane.is_some() && last.plane_frame == frame {
+            return last.plane_same;
+        }
+        let (at, len) = self.memory();
+        let now = with_title(at as *const u8, len, digest);
+        let same = last.plane == Some(now);
+        last.plane = Some(now);
+        last.plane_frame = frame;
+        last.plane_same = same;
+        if same {
+            last.plane_changes = 0;
+        } else {
+            last.plane_changes += 1;
+            if last.plane_changes >= VIDEO {
+                last.plane_changes = 0;
+                last.plane_trust_until = frame + TRUST;
+            }
+        }
+        same
     }
 
     /// Returns the bytes of title memory read.
@@ -1769,7 +1863,7 @@ impl Staging {
 /// upload from it hold it until they have run); the next upload makes one
 /// anew.
 pub(crate) fn unstage(resource: This) {
-    let mut map = STAGING.write().unwrap_or_else(|e| e.into_inner());
+    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
         map.remove(&(resource as usize));
     }
@@ -1777,7 +1871,7 @@ pub(crate) fn unstage(resource: This) {
 
 /// Where a staged title texture's memory is: address and bytes.
 pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
-    let map = STAGING.read().unwrap_or_else(|e| e.into_inner());
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let (at, len) = map.as_ref()?.get(&(resource as usize))?.memory();
     Some((at as u64, len as u64))
 }
@@ -1795,11 +1889,10 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     let mut print = 0u128;
     READ.with(|read| {
         let mut read = read.borrow_mut();
-        if read.len() < 3 * WINDOW {
-            read.resize(3 * WINDOW, 0);
-        }
+        read.resize(3 * WINDOW, 0);
         let mut take = |from: usize, bytes: usize| {
-            crate::host::copy_mapped_zeroed(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes);
+            read[..bytes].fill(0);
+            crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
             print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
         };
         if len <= 3 * WINDOW {
@@ -1821,7 +1914,7 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
     use std::sync::atomic::Ordering::Relaxed;
-    let map = STAGING.read().unwrap_or_else(|e| e.into_inner());
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let staging = map.as_ref()?.get(&(resource as usize))?;
     Some((staging.uploaded.load(Relaxed), staging.dirty.load(Relaxed)))
 }
@@ -1829,7 +1922,7 @@ pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
 /// The first level a title texture's staging buffer holds; `u32::MAX`
 /// without one.
 fn staged_from(resource: This) -> u32 {
-    let map = STAGING.read().unwrap_or_else(|e| e.into_inner());
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     map.as_ref()
         .and_then(|map| map.get(&(resource as usize)))
         .map_or(u32::MAX, |s| s.first)
@@ -1880,7 +1973,7 @@ pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
 }
 
 pub(crate) fn is_staged(resource: This) -> bool {
-    let map = STAGING.read().unwrap_or_else(|e| e.into_inner());
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     map.as_ref().is_some_and(|map| map.contains_key(&(resource as usize)))
 }
 
@@ -1903,7 +1996,7 @@ pub(crate) fn is_staged(resource: This) -> bool {
 pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let s = {
-        let map = STAGING.read().unwrap_or_else(|e| e.into_inner());
+        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
         map.as_ref()?.get(&(resource as usize))?.clone()
     };
     let whole = !ask
@@ -2120,21 +2213,12 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
-    {
-        let map = STAGING.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = map.as_ref().and_then(|map| map.get(&(resource as usize)))
-            && s.first <= first.max(copy.base)
-            && s.serial == copy.serial
-        {
-            return Some(s.clone());
-        }
-    }
     let texture = &copy.texture;
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();
-    let mut map = STAGING.write().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::default);
+    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
     if let Some(s) = map.get(&(resource as usize))
         && s.first <= first.max(copy.base)
         && s.serial == copy.serial
