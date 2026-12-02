@@ -8608,11 +8608,13 @@ fn submit_split_line(frames: f64) {
     let r: [f64; 3] = std::array::from_fn(|i| REFRESH_NS[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     if r.iter().sum::<f64>() > 0.0 {
         tracing::info!(
-            "refreshes before steps per frame, threads' sum: {:.2} ms checking which copy nothing, {:.2} asking the write watch ahead, {:.2} updating;              slowest one {:.2} ms over {:.1} MB, {:.1} a frame over 1 ms",
+            "refreshes before steps per frame, threads' sum: {:.2} ms checking which copy nothing, {:.2} asking the write watch ahead, {:.2} updating;              slowest one {:.2} ms over {:.1} MB, {:.1} a frame over 1 ms; GetWriteWatch {:.0} calls a frame, {:.2} ms a frame (threads' sum)",
             r[0], r[1], r[2],
             REFRESH_SLOWEST[0].swap(0, Ordering::Relaxed) as f64 / 1e6,
             REFRESH_SLOWEST[1].swap(0, Ordering::Relaxed) as f64 / 1e6,
-            REFRESH_SLOWEST[2].swap(0, Ordering::Relaxed) as f64 / frames
+            REFRESH_SLOWEST[2].swap(0, Ordering::Relaxed) as f64 / frames,
+            crate::watch::KERNEL_ASKS[0].swap(0, Ordering::Relaxed) as f64 / frames,
+            crate::watch::KERNEL_ASKS[1].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames
         );
     }
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
@@ -9557,11 +9559,14 @@ impl Batch {
             if light {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 let many = refreshes.len() > FEW;
+                let deferred_copies: std::sync::Arc<std::sync::Mutex<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool)>>> =
+                    std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let defer_cl = deferred_copies.clone();
                 crate::shadow::wide_chunks(
                     0,
                     |_| {},
                     refreshes.len(),
-                    128,
+                    refresh_chunk(),
                     move |start, end| {
                         let mut need = [0usize; 128];
                         let mut need_len = 0usize;
@@ -9585,12 +9590,38 @@ impl Batch {
                         if skipped > 0 {
                             FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
                         }
+                        let mut local_def: Vec<(usize, usize, bool)> = Vec::new();
                         for &idx in &need[..need_len] {
                             let (shadow, from, to) = &refreshes[idx];
-                            Self::update(shadow, *from, *to);
+                            local_def.clear();
+                            let copied = shadow.update_or_defer(*from, *to - *from, 256 << 10, &mut local_def);
+                            if !local_def.is_empty() {
+                                let mut g = defer_cl.lock().unwrap_or_else(|e| e.into_inner());
+                                for &(a, b, k) in &local_def {
+                                    g.push((shadow.clone(), a, b, k));
+                                }
+                            }
+                            if copied > 0 {
+                                PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+                            }
                         }
                     },
                 );
+                let deferred_copies = std::mem::take(&mut *deferred_copies.lock().unwrap_or_else(|e| e.into_inner()));
+                if !deferred_copies.is_empty() {
+                    crate::shadow::wide_chunks(
+                        0,
+                        |_| {},
+                        deferred_copies.len(),
+                        1,
+                        move |start, end| {
+                            for idx in start..end {
+                                let (shadow, from, to, known) = &deferred_copies[idx];
+                                shadow.take_part(*from, *to, *known);
+                            }
+                        },
+                    );
+                }
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes

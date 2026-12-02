@@ -406,6 +406,10 @@ thread_local! {
 /// The pages of `[first, last)` the kernel says were written since it was
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
+/// `GetWriteWatch` calls and their nanoseconds, summed over threads, since
+/// the last frame line took them ([`kernel_asks`]).
+pub(crate) static KERNEL_ASKS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
@@ -416,6 +420,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             found.resize(count, 0);
         }
         let mut granularity = 0;
+        let asked = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         // SAFETY: the answer buffer holds `count` entries.
@@ -429,6 +434,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 &mut granularity,
             )
         } != 0;
+        KERNEL_ASKS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        KERNEL_ASKS[1].fetch_add(asked.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         {
             tally(10, u64::from(failed));

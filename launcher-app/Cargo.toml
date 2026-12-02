@@ -1,6 +1,6 @@
 [package]
 name = "blacksi-launcher"
-version = "2.5.12"
+version = "2.5.13"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
