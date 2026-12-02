@@ -205,6 +205,8 @@ fn port_env(c: &Value, hw: &Value) -> Map<String, Value> {
     if !out.is_empty() {
         set("VICTORY_LEAVE_OUT", out.join(","));
     }
+    // La versión del port en el título de la ventana del juego.
+    set("BLACKSI_VERSION", VERSION.into());
     let upscaler = s(c, "Upscaler");
     if upscaler == "off" || !nvidia {
         set("VICTORY_DLSS", "0".into());
@@ -220,7 +222,7 @@ fn port_env(c: &Value, hw: &Value) -> Map<String, Value> {
             set("VICTORY_FRAMEGEN", "0".into());
         } else {
             set("VICTORY_FRAMEGEN", "1".into());
-            set("VICTORY_FRAMEGEN_X", fg.trim_end_matches('x').into());
+            set("VICTORY_FRAMEGEN_FRAMES", fg.trim_end_matches('x').into());
         }
     }
     if b(c, "Mnk") {

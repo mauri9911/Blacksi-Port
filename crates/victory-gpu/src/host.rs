@@ -10787,7 +10787,10 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let _ = &self.caption;
-        let text = format!("Secret Americas | Blacksi Port v2.2.0 | {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        // The launcher's version (`BLACKSI_VERSION`, set by Blacksi Port's launcher).
+        static VERSION: OnceLock<String> = OnceLock::new();
+        let version = VERSION.get_or_init(|| std::env::var("BLACKSI_VERSION").map(|v| format!(" v{}", v.trim())).unwrap_or_default());
+        let text = format!("Secret Americas | Blacksi Port{version} | {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
         if let Ok(path) = std::env::var("VICTORY_TELEMETRY_FILE") {
             let json = format!("{{\"fps\":{fps:.2},\"ms\":{ms:.2},\"draws\":{draws:.0}}}");
             let _ = std::fs::write(path, json);
