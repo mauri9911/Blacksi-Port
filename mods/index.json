@@ -19,13 +19,13 @@
     {
       "id": "blacksi-trainer",
       "name": "Blacksi Trainer",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "author": "Blacksi (basado en el trainer de VIper)",
       "icon": "🎮",
       "description": "Menú de trucos en español: F4 abre el menú (vehículos, jugador, armas, mundo, clima, hora). F5 vehículo, F6 armas, F7 sacar búsqueda, F8 nunca buscado, F9 invencible.",
       "requires": "VIper",
-      "url": "https://github.com/mauri9911/Blacksi-Port/releases/download/mod-blacksi-trainer-0.1.1/blacksi-trainer-0.1.1.zip",
-      "sha256": "276be137b33677c8ef2b018d41c740de982c623c3daf17de65eab7f253944e15",
+      "url": "https://github.com/mauri9911/Blacksi-Port/releases/download/mod-blacksi-trainer-0.1.2/blacksi-trainer-0.1.2.zip",
+      "sha256": "427e922806064c25854b6dfe3fdd343a59be72fd0ab23f902774cc55c3dc510a",
       "files": [
         "blacksi_trainer.dll"
       ]

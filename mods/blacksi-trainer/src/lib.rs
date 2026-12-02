@@ -322,6 +322,9 @@ struct TrainerMenu {
     fixed_criminal: Option<CriminalStatus>,
     /// Periodic re-apply task while `fixed_criminal` is set.
     criminal_task: Option<TaskId>,
+    /// La ropa que tenía puesta cada personaje la última vez que se lo dejó (modelo, ropa), y el
+    /// personaje original de la partida: cambiar a otro y volver no lo deja invisible.
+    wardrobe: alloc::rc::Rc<core::cell::RefCell<(Vec<(Model, viper::appearance::Outfit)>, Option<Model>)>>,
 }
 
 /// Logs `msg` and shows it on screen.
@@ -686,26 +689,44 @@ impl MenuHandler for TrainerMenu {
             Event::Selected { page: CHARACTER, row } => match CHARACTERS.get(row) {
                 Some(&(name, model)) => {
                     // The model may need to stream in first: retried until it is.
+                    let wardrobe = self.wardrobe.clone();
                     g.after(0, move |g| {
-                        // La ropa de antes, por si el personaje nuevo es el mismo modelo.
-                        let before = g.player().ok().and_then(|me| {
-                            let same = me.model().ok() == Some(model);
-                            if same { viper::appearance::Outfit::of(g, &*me).ok() } else { None }
-                        });
+                        let mut w = wardrobe.borrow_mut();
+                        // Antes de cambiar: se guarda la ropa del personaje actual.
+                        if let Ok(me) = g.player() {
+                            if let Ok(cur) = me.model() {
+                                if !g.player_model_changed() {
+                                    w.1 = Some(cur);
+                                }
+                                if let Ok(o) = viper::appearance::Outfit::of(g, &*me) {
+                                    if let Some(i) = w.0.iter().position(|(m, _)| *m == cur) {
+                                        let (_, old) = w.0.remove(i);
+                                        old.release(g);
+                                    }
+                                    w.0.push((cur, o));
+                                }
+                            }
+                        }
+                        // Volver al personaje original: el juego lo deja como estaba, con su ropa.
+                        if w.1 == Some(model) {
+                            g.restore_player_model()?;
+                            say(g, &alloc::format!("Jugando como {name}"));
+                            return Ok(());
+                        }
                         g.set_player_model(model)?;
                         say(g, &alloc::format!("Jugando como {name}"));
                         // Un modelo de protagonista creado por un mod viene sin ropa (invisible): se
-                        // viste con la de otro del mismo modelo que haya cerca, o con la de antes.
+                        // viste con la de otro del mismo modelo que haya cerca, o con la que tenía.
                         let me = g.player()?;
                         let mine = me.entity().address();
-                        let donor = g
+                        let near = g
                             .nearby_peds(80.0)?
                             .into_iter()
                             .find(|n| n.entity().address() != mine && n.model().ok() == Some(model))
-                            .and_then(|n| viper::appearance::Outfit::of(g, &n).ok())
-                            .or(before);
-                        match donor {
-                            Some(o) => {
+                            .and_then(|n| viper::appearance::Outfit::of(g, &n).ok());
+                        let saved = w.0.iter().find(|(m, _)| *m == model).map(|(_, o)| *o);
+                        match (near, saved) {
+                            (Some(o), _) => {
                                 let r = o.apply(g, &*me, |_, r| {
                                     viper::log!("trainer: ropa del personaje: {r:?}");
                                     Ok(())
@@ -713,7 +734,12 @@ impl MenuHandler for TrainerMenu {
                                 o.release(g);
                                 r?;
                             }
-                            None => viper::log!("trainer: no encontre ropa para {name}"),
+                            // La guardada sigue siendo del armario: no se libera.
+                            (None, Some(o)) => o.apply(g, &*me, |_, r| {
+                                viper::log!("trainer: ropa guardada: {r:?}");
+                                Ok(())
+                            })?,
+                            (None, None) => say(g, &alloc::format!("No hay ropa de {name} cerca: puede verse invisible hasta que te cambies de ropa en una tienda o vuelvas a tu personaje.")),
                         }
                         Ok(())
                     });
