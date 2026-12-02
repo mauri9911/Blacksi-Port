@@ -33,13 +33,13 @@
     {
       "id": "blacksi-mp",
       "name": "Blacksi MP — Multijugador fantasma",
-      "version": "0.5.1",
+      "version": "0.6.0",
       "author": "Blacksi",
       "icon": "👥",
-      "description": "Multijugador para 2 (LAN o VPN): el mismo mundo para los dos. El invitado ve el tráfico y los peatones del anfitrión (cerca de los dos), los autos se mueven fluido, lo que el invitado le hace a un NPC le llega al anfitrión, y la policía persigue a los dos. Teclas: F3 prende/apaga, F2 subirte al auto del otro, T chat, Shift+F2 ir hasta el otro, Shift+F3 distancia. En Mods → Multijugador: tu nombre, la IP del otro y uno solo marca \"Soy el anfitrión\". Necesita VIper 0.1.7-b1.",
+      "description": "Multijugador para 2 (LAN o VPN): el mismo mundo para los dos. El invitado ve el tráfico y los peatones del anfitrión (cerca de los dos), los autos se mueven fluido, lo que el invitado le hace a un NPC le llega al anfitrión, y la policía persigue a los dos. Arranca desconectado: F3 abre el menú para conectarte o desconectarte. Teclas: F2 subirte al auto del otro, T chat, Shift+F2 ir hasta el otro, Shift+F3 distancia. En Mods → Multijugador: tu nombre, la IP del otro y uno solo marca \"Soy el anfitrión\". Necesita VIper 0.1.7-b1.",
       "requires": "VIper",
-      "url": "https://github.com/mauri9911/Blacksi-Port/releases/download/mod-blacksi-mp-0.5.1/blacksi-mp-0.5.1.zip",
-      "sha256": "e91f28f19035971d38beff590743badba0baff3ebb75c786d9cd64c7b95d4331",
+      "url": "https://github.com/mauri9911/Blacksi-Port/releases/download/mod-blacksi-mp-0.6.0/blacksi-mp-0.6.0.zip",
+      "sha256": "b417cbe57727941bcf0ceacb3f051a13fc33fc821dac86def30a19d9fcd0299d",
       "files": [
         "blacksi_mp.dll"
       ]

@@ -1,4 +1,4 @@
-﻿//! Blacksi MP 0.2: multijugador "fantasma" para 2, con auto compartido y el mundo del anfitrión.
+//! Blacksi MP 0.2: multijugador "fantasma" para 2, con auto compartido y el mundo del anfitrión.
 //!
 //! Cada 100 ms el mod manda un paquete por UDP a 127.0.0.1:27961, donde escucha el puente del
 //! launcher de Blacksi Port, y recibe por el mismo socket lo del otro jugador. (El runtime solo deja
@@ -21,7 +21,7 @@
 //! | `mp_ride`    | F2    | Subirte al auto del otro / bajarte. |
 //! | `mp_goto`    | Shift+F2 | Ir a donde está el otro.       |
 //! | `mp_where`   | Shift+F3 | A qué distancia y dirección está. |
-//! | `mp_toggle`  | F3    | Prende / apaga el multijugador.   |
+//! | (menú)       | F3    | Conectarse/desconectarse y lo demás. |
 
 #![no_std]
 
@@ -153,7 +153,7 @@ struct State {
 viper::register!(register);
 
 fn register(m: &mut Mod) {
-    let st = Rc::new(RefCell::new(State { on: true, ..State::default() }));
+    let st = Rc::new(RefCell::new(State { on: false, ..State::default() }));
 
     let s = st.clone();
     m.on_start(move |g| {
@@ -168,77 +168,127 @@ fn register(m: &mut Mod) {
             }
             Ok(Flow::Continue)
         });
-        g.notify("Blacksi MP listo (F3 prende/apaga).")
+        g.notify("Blacksi MP listo: F3 abre el menu para conectarte.")
     });
 
     // F2: subirse de acompañante al auto del otro jugador (o bajarse del auto en el que estés).
     let s = st.clone();
-    m.action("mp_ride", Key::F2, move |g| {
-        let st = s.borrow();
-        let me = g.player()?;
-        if let Some(v) = me.vehicle()? {
-            me.leave_vehicle(&v)?;
-            return Ok(());
-        }
-        let Some(car) = st.ghost_car.and_then(|(h, _)| g.vehicle_from_handle(h)).filter(|v| v.is_alive()) else {
-            return g.notify("El otro jugador no esta en un auto.");
-        };
-        if dist(car.position()?, me.position()?) > 12.0 {
-            return g.notify("Acercate al auto del otro jugador.");
-        }
-        let seats = car.passenger_seats()?;
-        let free = (0..seats.min(8) as u8).map(Seat::Passenger).find(|&s| car.is_seat_free(s).unwrap_or(false));
-        match free {
-            Some(seat) => me.put_in_vehicle(&car, seat),
-            None => g.notify("No hay asiento libre."),
-        }
-    });
-
+    m.action("mp_ride", Key::F2, move |g| ride(g, &s.borrow()));
     // T: mandar un mensaje al otro jugador.
     let s = st.clone();
-    m.action("mp_chat", Key::T, move |g| {
-        let s = s.clone();
-        g.ask_text("Mensaje para el otro jugador", "", move |_, text| {
-            if let Some(t) = text.map(|t| t.trim().chars().filter(|c| !c.is_control()).take(100).collect::<String>()).filter(|t| !t.is_empty()) {
-                let mut st = s.borrow_mut();
-                let n = st.my_chat.as_ref().map_or(1, |(n, _)| n + 1);
-                st.my_chat = Some((n, t));
-            }
-            Ok(())
-        })
-    });
-
+    m.action("mp_chat", Key::T, move |g| chat(g, s.clone()));
     // Shift+F2: ir a donde está el otro jugador.
     let s = st.clone();
-    m.action("mp_goto", Chord::new(Key::F2).shift(), move |g| {
-        let st = s.borrow();
-        let Some(at) = st.peer_at else { return g.notify("No hay otro jugador conectado.") };
-        let me = g.player()?;
-        if me.vehicle()?.is_some() {
-            return g.notify("Bajate del auto primero.");
-        }
-        me.teleport(Vec3 { x: at.x + 2.0, y: at.y, z: at.z })
-    });
-
+    m.action("mp_goto", Chord::new(Key::F2).shift(), move |g| goto(g, &s.borrow()));
     // Shift+F3: a qué distancia y para qué lado está el otro.
     let s = st.clone();
-    m.action("mp_where", Chord::new(Key::F3).shift(), move |g| {
-        let st = s.borrow();
-        let Some(at) = st.peer_at else { return g.notify("No hay otro jugador conectado.") };
-        let p = g.player()?.position()?;
-        let name = if st.peer_name.is_empty() { "El otro jugador" } else { st.peer_name.as_str() };
-        g.notify(&alloc::format!("{name} esta a {:.0} m al {}.", dist(p, at), compass(at.x - p.x, at.y - p.y)))
-    });
+    m.action("mp_where", Chord::new(Key::F3).shift(), move |g| where_is(g, &s.borrow()));
+    // F3: el menú del multijugador (conectarse o no, y lo demás).
+    m.menu(Key::F3, MpMenu { st });
+}
 
-    let s = st;
-    m.action("mp_toggle", Key::F3, move |g| {
-        let mut st = s.borrow_mut();
-        st.on = !st.on;
-        if !st.on {
-            remove_all(g, &mut st);
+const MP_MAIN: u32 = 1;
+const ROW_CONNECT: usize = 0;
+const ROW_WHERE: usize = 1;
+const ROW_GOTO: usize = 2;
+const ROW_RIDE: usize = 3;
+const ROW_CHAT: usize = 4;
+
+struct MpMenu {
+    st: Rc<RefCell<State>>,
+}
+
+impl viper::MenuHandler for MpMenu {
+    fn open(&mut self, _g: &Game<'_>) -> Result<viper::Page> {
+        let st = self.st.borrow();
+        let who = if st.peer_name.is_empty() { String::from("nadie todavía") } else { st.peer_name.clone() };
+        Ok(viper::Page::new(
+            MP_MAIN,
+            "Multijugador",
+            alloc::vec![
+                viper::Row::toggle("Conectado", st.on).description("Prendido: ves al otro jugador y comparten el mundo. Apagado: jugás solo."),
+                viper::Row::action("Dónde está").detail(who),
+                viper::Row::action("Ir hasta el otro jugador").description("A pie: aparecés al lado suyo."),
+                viper::Row::action("Subirme a su auto / bajarme"),
+                viper::Row::action("Mandar mensaje"),
+            ],
+        ))
+    }
+
+    fn event(&mut self, g: &Game<'_>, menu: &mut viper::Menu, event: viper::menu::Event) -> Result<()> {
+        use viper::menu::Event;
+        match event {
+            Event::Toggled { page: MP_MAIN, row: ROW_CONNECT, on } => {
+                let mut st = self.st.borrow_mut();
+                st.on = on;
+                if !on {
+                    remove_all(g, &mut st);
+                }
+                g.notify(if on { "Multijugador: conectado" } else { "Multijugador: desconectado" })
+            }
+            Event::Selected { page: MP_MAIN, row: ROW_WHERE } => where_is(g, &self.st.borrow()),
+            Event::Selected { page: MP_MAIN, row: ROW_GOTO } => {
+                menu.close();
+                goto(g, &self.st.borrow())
+            }
+            Event::Selected { page: MP_MAIN, row: ROW_RIDE } => {
+                menu.close();
+                ride(g, &self.st.borrow())
+            }
+            Event::Selected { page: MP_MAIN, row: ROW_CHAT } => {
+                menu.close();
+                chat(g, self.st.clone())
+            }
+            _ => Ok(()),
         }
-        g.notify(if st.on { "Multijugador: ON" } else { "Multijugador: OFF" })
-    });
+    }
+}
+
+fn ride(g: &Game, st: &State) -> Result<()> {
+    let me = g.player()?;
+    if let Some(v) = me.vehicle()? {
+        me.leave_vehicle(&v)?;
+        return Ok(());
+    }
+    let Some(car) = st.ghost_car.and_then(|(h, _)| g.vehicle_from_handle(h)).filter(|v| v.is_alive()) else {
+        return g.notify("El otro jugador no esta en un auto.");
+    };
+    if dist(car.position()?, me.position()?) > 12.0 {
+        return g.notify("Acercate al auto del otro jugador.");
+    }
+    let seats = car.passenger_seats()?;
+    let free = (0..seats.min(8) as u8).map(Seat::Passenger).find(|&s| car.is_seat_free(s).unwrap_or(false));
+    match free {
+        Some(seat) => me.put_in_vehicle(&car, seat),
+        None => g.notify("No hay asiento libre."),
+    }
+}
+
+fn chat(g: &Game, s: Rc<RefCell<State>>) -> Result<()> {
+    g.ask_text("Mensaje para el otro jugador", "", move |_, text| {
+        if let Some(t) = text.map(|t| t.trim().chars().filter(|c| !c.is_control()).take(100).collect::<String>()).filter(|t| !t.is_empty()) {
+            let mut st = s.borrow_mut();
+            let n = st.my_chat.as_ref().map_or(1, |(n, _)| n + 1);
+            st.my_chat = Some((n, t));
+        }
+        Ok(())
+    })
+}
+
+fn goto(g: &Game, st: &State) -> Result<()> {
+    let Some(at) = st.peer_at.filter(|_| st.on) else { return g.notify("No hay otro jugador conectado.") };
+    let me = g.player()?;
+    if me.vehicle()?.is_some() {
+        return g.notify("Bajate del auto primero.");
+    }
+    me.teleport(Vec3 { x: at.x + 2.0, y: at.y, z: at.z })
+}
+
+fn where_is(g: &Game, st: &State) -> Result<()> {
+    let Some(at) = st.peer_at.filter(|_| st.on) else { return g.notify("No hay otro jugador conectado.") };
+    let p = g.player()?.position()?;
+    let name = if st.peer_name.is_empty() { "El otro jugador" } else { st.peer_name.as_str() };
+    g.notify(&alloc::format!("{name} esta a {:.0} m al {}.", dist(p, at), compass(at.x - p.x, at.y - p.y)))
 }
 
 fn tick(g: &Game, st: &mut State) -> Result<()> {
