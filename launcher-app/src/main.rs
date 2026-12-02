@@ -614,9 +614,10 @@ fn self_update(release: &str) -> Result<String, String> {
     let dst = here();
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     // Se cierran todas las copias del launcher (también un puente `--bridge` abierto aparte): con
-    // cualquiera abierta, Windows no deja reemplazar el exe.
+    // cualquiera abierta, Windows no deja reemplazar el exe. Sin `/t`: este script lo abre el
+    // launcher, y cerrar su árbol lo cerraba a él mismo antes de copiar nada (2.5.8 a 2.5.14).
     let script = format!(
-        "@echo off\r\ntimeout /t 2 /nobreak >nul\r\ntaskkill /f /t /pid {pid} >nul 2>&1\r\ntaskkill /f /im \"Blacksi Port.exe\" >nul 2>&1\r\ntimeout /t 2 /nobreak >nul\r\nrobocopy \"{src}\" \"{dst}\" /E /R:10 /W:1 /XF blacksi.json actualizacion_intentada.txt >nul\r\nstart \"\" \"{exe}\"\r\n",
+        "@echo off\r\ntimeout /t 2 /nobreak >nul\r\ntaskkill /f /pid {pid} >nul 2>&1\r\ntaskkill /f /im \"Blacksi Port.exe\" >nul 2>&1\r\ntimeout /t 2 /nobreak >nul\r\nrobocopy \"{src}\" \"{dst}\" /E /R:10 /W:1 /XF blacksi.json actualizacion_intentada.txt >nul\r\nstart \"\" \"{exe}\"\r\n",
         pid = std::process::id(), src = src.display(), dst = dst.display(), exe = exe.display()
     );
     let cmd = tmp.join("actualizar.cmd");
