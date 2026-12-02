@@ -78,7 +78,7 @@ fn b(c: &Value, k: &str) -> bool {
 fn hardware() -> Value {
     let script = "$c=Get-CimInstance Win32_Processor|Select -First 1;$v=Get-CimInstance Win32_VideoController;$g=($v|?{$_.Name -match 'NVIDIA'}|Select -First 1);if(-not $g){$g=($v|?{$_.Name -match 'Radeon RX|Arc'}|Select -First 1)};if(-not $g){$g=$v|Select -First 1};\
         $r=[math]::Round(((Get-CimInstance Win32_PhysicalMemory|Measure Capacity -Sum).Sum/1GB),0);\
-        @{cpu=$c.Name.Trim();cores=[int]$c.NumberOfCores;gpu=$(if($g){$g.Name.Trim()}else{'N/D'});ram=$r;drv=$(if($g){$g.DriverVersion}else{''});os=((Get-CimInstance Win32_OperatingSystem)|%{$_.Caption+' '+$_.BuildNumber})}|ConvertTo-Json -Compress";
+        $vr=0;Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' -EA SilentlyContinue|?{$g -and $_.DriverDesc -eq $g.Name}|%{$m=$_.'HardwareInformation.qwMemorySize';if($m){$vr=[math]::Round($m/1GB,0)}};        @{cpu=$c.Name.Trim();cores=[int]$c.NumberOfCores;threads=[int]$c.NumberOfLogicalProcessors;gpu=$(if($g){$g.Name.Trim()}else{'N/D'});vram=$vr;ram=$r;drv=$(if($g){$g.DriverVersion}else{''});os=((Get-CimInstance Win32_OperatingSystem)|%{$_.Caption+' '+$_.BuildNumber})}|ConvertTo-Json -Compress";
     Command::new("powershell")
         .args(["-NoProfile", "-Command", script])
         .creation_flags(NO_WINDOW)
@@ -86,6 +86,40 @@ fn hardware() -> Value {
         .ok()
         .and_then(|o| serde_json::from_slice(&o.stdout).ok())
         .unwrap_or_else(|| json!({"cpu": "N/D", "cores": 6, "gpu": "N/D", "ram": 16}))
+}
+
+/// La configuración que conviene para esta PC (botón "Configuración automática"): los ajustes a
+/// cambiar y una explicación corta. Reglas medidas en dos PCs (7500X3D + 5060 Ti 16 GB y
+/// 8700F + 5060 8 GB): los hilos del port van con los núcleos que le quedan libres al juego, y con
+/// 8 GB de video o menos se baja el DLSS y no se usa Frame Generation (sin 30 fps de base no ayuda).
+fn auto_config(hw: &Value) -> Value {
+    let cores = hw["cores"].as_u64().unwrap_or(6);
+    let ram = hw["ram"].as_u64().unwrap_or(16);
+    let vram = hw["vram"].as_u64().unwrap_or(0);
+    let gpu = hw["gpu"].as_str().unwrap_or("");
+    let rtx = gpu.contains("RTX");
+    let new_rtx = ["RTX 40", "RTX 50"].iter().any(|g| gpu.contains(g));
+    let threads = cores.saturating_sub(2).clamp(2, 6).to_string();
+    let big_vram = vram >= 12;
+    let console = if big_vram && ram >= 32 && cores >= 8 { "series-x" } else { "series-s" };
+    let upscaler = if !rtx { "off" } else if vram > 0 && vram <= 8 { "performance" } else if vram <= 12 { "balanced" } else { "quality" };
+    let frame_gen = if new_rtx && big_vram { "2x" } else { "off" };
+    let af = if vram > 0 && vram <= 8 { "4" } else { "16" };
+    let why = format!(
+        "{cores} núcleos → {threads} hilos por grupo; {} de video → {} y Frame Generation {}; {ram} GB de RAM → perfil {}.",
+        if vram > 0 { format!("{vram} GB") } else { "memoria desconocida".into() },
+        if rtx { format!("DLSS {upscaler}") } else { "sin DLSS (no es RTX)".into() },
+        if frame_gen == "off" { "apagado" } else { "2x" },
+        if console == "series-x" { "Series X" } else { "Series S" },
+    );
+    json!({
+        "set": {
+            "Console": console, "Native1440p": false, "Upscaler": upscaler, "DlssPreset": if rtx { "k" } else { "default" },
+            "FrameGen": frame_gen, "Af": af, "Uncapped": true,
+            "WideThreads": threads, "LandThreads": threads, "ThinThreads": threads,
+        },
+        "why": why,
+    })
 }
 
 fn auto(v: String, fallback: u64) -> String {
@@ -873,6 +907,7 @@ fn handle(msg: &str, hw: &Value, proxy: &EventLoopProxy<UserEvent>) {
                 std::fs::write(config_path(), serde_json::to_string_pretty(c).unwrap_or_default()).map(|_| json!("Guardado")).map_err(|e| e.to_string())
             }
             "ips" => Ok(json!(local_ips())),
+            "auto_config" => Ok(auto_config(&hw)),
             "verify" => verify(c),
             "self_update" => self_update(args["release"].as_str().unwrap_or_default()).map(Value::String),
             "save_export" => save_export(c).map(Value::String),

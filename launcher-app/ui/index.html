@@ -175,6 +175,7 @@ pre.env{max-height:330px;overflow:auto;font:12px Consolas,monospace;color:#c9c9d
       <h2>Gráficos</h2><p class="sub">Calidad de imagen, reescalado y efectos.</p>
       <div class="cards">
         <div class="card">
+          <div class="row"><div><label>Configuración automática</label><p>Mira tu procesador, tu placa de video y tu RAM, y elige los gráficos y los hilos que mejor le van a tu PC.</p></div><button class="btn pri" id="autoCfg" type="button">Configurar</button></div>
           <div class="row"><div><label>Perfil de consola</label><p>Series X dibuja más, Series S va más rápido.</p></div><div class="seg" data-k="Console" data-o="series-s:Series S,series-x:Series X"></div></div>
           <div class="row"><div><label>1440p nativo</label><p>Solo con perfil Series X.</p></div><label class="sw"><input type="checkbox" data-k="Native1440p"><span></span></label></div>
           <div class="row"><div><label>Reescalado DLSS</label><p>DLAA en Series S se usa como Calidad.</p></div><div class="seg" data-k="Upscaler" data-o="quality:Calidad,balanced:Equil.,performance:Rend.,ultraperformance:Ultra,dlaa:DLAA,off:Off"></div></div>
@@ -321,6 +322,9 @@ document.getElementById("play").onclick=async()=>{
     }
     toast(await call("launch",{config:cfg}),"ok");fpsHist.length=0;}catch(e){toast(e,"err");}
   setTimeout(()=>{b.classList.remove("busy");b.querySelector("span").textContent="JUGAR";},2500);
+};
+document.getElementById("autoCfg").onclick=async()=>{
+  try{const r=await call("auto_config");Object.assign(cfg,r.set);bind();changed();toast("Configurado: "+r.why,"ok");}catch(x){toast(x,"err");}
 };
 document.getElementById("save").onclick=()=>call("save",{config:cfg}).then(()=>toast("Configuración guardada","ok"));
 document.getElementById("showEnv").onclick=async()=>{const e=await call("env",{config:cfg});envOut.textContent=Object.entries(e).map(([k,v])=>k+"="+v).join("\n");};
