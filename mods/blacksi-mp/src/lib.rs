@@ -683,13 +683,17 @@ fn steer(e: &viper::Entity, at: Vec3, vel: Vec3, heading: f32) {
     let target = Vec3 { x: at.x + vel.x * 0.15, y: at.y + vel.y * 0.15, z: at.z + vel.z * 0.15 };
     let here = e.position().unwrap_or(target);
     let off = sub(target, here);
+    let moving = vel.x * vel.x + vel.y * vel.y > 0.25;
     if dist(here, target) > 5.0 {
         let _ = e.set_position(target);
         let _ = e.set_velocity(vel);
-    } else {
-        let _ = e.set_velocity(Vec3 { x: vel.x + off.x * 1.5, y: vel.y + off.y * 1.5, z: vel.z + off.z * 1.5 });
+        let _ = e.set_heading(heading);
+    } else if moving || off.x * off.x + off.y * off.y > 1.0 {
+        // Solo en el plano: la altura la pone la física (corregirla hace rebotar la suspensión).
+        let _ = e.set_velocity(Vec3 { x: vel.x + off.x * 1.5, y: vel.y + off.y * 1.5, z: vel.z });
+        let _ = e.set_heading(heading);
     }
-    let _ = e.set_heading(heading);
+    // Quieto y en su lugar: no se toca, así los estacionados no rebotan.
 }
 
 /// El anfitrión aplica a sus NPC el daño que les hizo el invitado (a sus títeres).

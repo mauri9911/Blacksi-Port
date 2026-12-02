@@ -442,14 +442,41 @@ fn report(c: &Value, hw: &Value) -> Value {
     json!({"title": anonymize(&title), "body": anonymize(&body), "crashes": crashes.len(), "fatal": fatal})
 }
 
-/// Abre el issue ya completo en el navegador: la persona lo revisa y lo manda con su cuenta.
+/// Deja en el escritorio un zip con el reporte anónimo y los logs (sin datos personales), para
+/// mandarlo por WhatsApp/Discord; no hace falta cuenta de GitHub.
 fn report_send(c: &Value, title: &str, body: &str) -> Result<Value, String> {
     mark_reported(c);
-    let enc = |t: &str| t.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
-    // Las URLs largas se cortan: el cuerpo va hasta ~6000 caracteres.
-    let body: String = body.chars().take(6000).collect();
-    let url = format!("https://github.com/mauri9911/Blacksi-Port/issues/new?title={}&body={}", enc(title), enc(&body));
-    Command::new("explorer").arg(url).spawn().map(|_| json!("Abriendo el reporte en el navegador")).map_err(|e| e.to_string())
+    let root = PathBuf::from(s(c, "DataRoot"));
+    let tmp = std::env::temp_dir().join("blacksi_reporte");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let dir = tmp.join("reporte-blacksi");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let _ = std::fs::write(dir.join("reporte.txt"), format!("{title}
+
+{body}"));
+    let game_mods = mods_dir(c).unwrap_or_default();
+    for (src, name) in [
+        (root.join("ultima_corrida_fox.log"), "ultima_corrida.log"),
+        (root.join("data_fox").join("7952987A").join("crashes.log"), "crashes.log"),
+        (root.join("precarga.log"), "precarga.log"),
+        (game_mods.join("blacksi-mp.log"), "blacksi-mp.log"),
+    ] {
+        if let Ok(b) = std::fs::read(&src) {
+            // Los logs pueden ser enormes: alcanza con el final.
+            let b = &b[b.len().saturating_sub(2_000_000)..];
+            let _ = std::fs::write(dir.join(name), anonymize(&String::from_utf8_lossy(b)));
+        }
+    }
+    let desk = std::env::var("USERPROFILE").map(|h| PathBuf::from(h).join("Desktop")).unwrap_or_else(|_| here());
+    let out = desk.join("reporte-blacksi.zip");
+    let _ = std::fs::remove_file(&out);
+    let ok = Command::new("tar").arg("-a").arg("-cf").arg(&out).arg("-C").arg(&tmp).arg("reporte-blacksi").creation_flags(NO_WINDOW).status().is_ok_and(|s| s.success());
+    let _ = std::fs::remove_dir_all(&tmp);
+    if !ok {
+        return Err("No se pudo armar el zip del reporte.".into());
+    }
+    let _ = Command::new("explorer").arg(format!("/select,{}", out.display())).spawn();
+    Ok(json!("Reporte guardado en el escritorio (reporte-blacksi.zip): mandáselo a Mauricio."))
 }
 
 /// Componentes que el port necesita y no se pueden poner en el zip: (nombre, URL oficial, SHA-256,
