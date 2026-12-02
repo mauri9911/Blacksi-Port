@@ -158,7 +158,21 @@ struct State {
 viper::register!(register);
 
 fn register(m: &mut Mod) {
-    let st = Rc::new(RefCell::new(State { on: false, ..State::default() }));
+    // `mp_autoconnect = true` en la sección [mod] de viper.toml: se conecta solo al entrar.
+    let auto = m.setting_bool("mp_autoconnect").unwrap_or(false);
+    let st = Rc::new(RefCell::new(State { on: auto, ..State::default() }));
+
+    // El nombre del otro sobre su cabeza: cada vez que el juego llama al mod, no cada 100 ms.
+    let s = st.clone();
+    let movie: Rc<RefCell<Option<viper::Movie>>> = Rc::new(RefCell::new(None));
+    m.on_start(move |g| {
+        let (s, movie) = (s.clone(), movie.clone());
+        g.every(0, move |g| {
+            name_tag(g, &s.borrow(), &mut movie.borrow_mut());
+            Ok(Flow::Continue)
+        });
+        Ok(())
+    });
 
     let s = st.clone();
     m.on_start(move |g| {
@@ -247,6 +261,60 @@ impl viper::MenuHandler for MpMenu {
             _ => Ok(()),
         }
     }
+}
+
+static TAG_MOVIE: &[u8] = include_bytes!("../movie/tag.gfx");
+
+/// Dónde cae `at` en la pantalla (0..1, arriba a la izquierda), visto desde la cámara del último
+/// cuadro; `None` si queda atrás, muy lejos o afuera.
+fn on_screen(g: &Game, at: Vec3) -> Option<(f32, f32)> {
+    let cam = g.rendered_camera();
+    let f = viper::camera::direction(cam.rotation);
+    let r = Vec3 { x: f.y, y: -f.x, z: 0.0 };
+    let rl = libm::sqrtf(r.x * r.x + r.y * r.y).max(1e-4);
+    let r = Vec3 { x: r.x / rl, y: r.y / rl, z: 0.0 };
+    let u = Vec3 { x: r.y * f.z - r.z * f.y, y: r.z * f.x - r.x * f.z, z: r.x * f.y - r.y * f.x };
+    let d = sub(at, cam.position);
+    let dot = |a: Vec3, b: Vec3| a.x * b.x + a.y * b.y + a.z * b.z;
+    let z = dot(d, f);
+    if !(0.5..150.0).contains(&z) || !cam.fov.is_finite() {
+        return None;
+    }
+    let t = libm::tanf(cam.fov.to_radians() / 2.0);
+    let x = 0.5 + dot(d, r) / (z * t * 16.0 / 9.0) / 2.0;
+    let y = 0.5 - dot(d, u) / (z * t) / 2.0;
+    ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then_some((x, y))
+}
+
+/// Pone (o esconde) el cartel con el nombre del otro jugador sobre la cabeza de su fantasma.
+fn name_tag(g: &Game, st: &State, movie: &mut Option<viper::Movie>) {
+    let at = st
+        .ghost
+        .filter(|_| st.on && !st.peer_name.is_empty())
+        .and_then(|h| g.ped_from_handle(h))
+        .and_then(|p| p.position().ok())
+        .and_then(|p| on_screen(g, Vec3 { x: p.x, y: p.y, z: p.z + 1.05 }));
+    if movie.is_none() {
+        if at.is_none() {
+            return;
+        }
+        match g.load_movie(TAG_MOVIE) {
+            Ok(m) => *movie = Some(m),
+            Err(e) => {
+                viper::log!("blacksi-mp: el cartel del nombre no cargo: {e:?}");
+                return;
+            }
+        }
+    }
+    let Some(mv) = movie.as_mut() else { return };
+    if !mv.is_shown() && mv.show(g).is_err() {
+        return; // NotReady hasta que la película corre su primer cuadro.
+    }
+    use viper::MovieArg;
+    let _ = match at {
+        Some((x, y)) => mv.call(g, "root.tag", &[MovieArg::Num(x as f64), MovieArg::Num(y as f64), MovieArg::Str(&st.peer_name)]),
+        None => mv.call(g, "root.tag", &[MovieArg::Num(-1.0), MovieArg::Num(-1.0), MovieArg::Str("")]),
+    };
 }
 
 fn ride(g: &Game, st: &State) -> Result<()> {

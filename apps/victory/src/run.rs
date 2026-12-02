@@ -6,6 +6,8 @@ use crate::{Console, Unimplemented};
 
 #[path = "native_1440p.rs"]
 mod native_1440p;
+#[path = "title_watchdog.rs"]
+mod title_watchdog;
 
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
@@ -152,6 +154,10 @@ pub fn run(
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
+    }
+    match title_watchdog::prepare(&mut prepared) {
+        Ok(()) => println!("watchdog       the title's hang watchdog waits instead of ending the run"),
+        Err(why) => println!("watchdog       the title's hang watchdog is {why}"),
     }
 
     // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
