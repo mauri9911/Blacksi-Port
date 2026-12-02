@@ -94,6 +94,8 @@ struct Packet {
     outfit: Option<String>,
     /// Daño del invitado a los NPC del anfitrión: (número, id, cuánto).
     damage: Vec<(u64, u64, i32)>,
+    /// Lo que hace con las manos: (arma en la mano, 0 = ninguna; si está atacando).
+    action: Option<(u32, bool)>,
 }
 
 /// Un títere: su handle, si es auto, el modelo y la última posición (para la velocidad).
@@ -148,6 +150,9 @@ struct State {
     damage_done: Vec<u64>,
     diag_at: u64,
     diag_ticks: u32,
+    /// El arma que ya tiene el fantasma en la mano y cuándo empezó a pelear por última vez.
+    ghost_weapon: u32,
+    fight_at: u64,
 }
 
 viper::register!(register);
@@ -457,6 +462,9 @@ fn make_packet(g: &Game, st: &State, p: Vec3, heading: f32) -> Result<String> {
     if !st.my_name.is_empty() {
         let _ = writeln!(out, "U {}", st.my_name);
     }
+    let weapon = me.weapon_in_hand().ok().flatten().map_or(0, |w| w.hash());
+    let attacking = viper::controls::pressed(g, viper::controls::ATTACK);
+    let _ = writeln!(out, "A {weapon} {}", attacking as u8);
     if let Some(v) = me.vehicle()? {
         let mine = me.entity().address();
         let seat = v.occupants()?.into_iter().find(|(_, o)| o.entity().address() == mine).map_or(-1, |(s, _)| s.script_index());
@@ -573,6 +581,9 @@ fn follow(g: &Game, st: &mut State, peer: &Packet) -> Result<()> {
         remove_ghost_car(g, st);
         ghost.teleport(at)?;
     }
+    if act(g, st, &ghost, peer)? {
+        return Ok(());
+    }
     let here = ghost.position()?;
     let d = dist(here, at);
     if d > SNAP_M {
@@ -590,6 +601,35 @@ fn follow(g: &Game, st: &mut State, peer: &Packet) -> Result<()> {
         ghost.set_heading(heading)?;
     }
     Ok(())
+}
+
+/// Copia lo que hace el otro con las manos: el arma que tiene y, si ataca, el fantasma pelea con
+/// quien tenga más cerca (vos incluido). `true` mientras pelea: entonces no se lo hace caminar.
+fn act(g: &Game, st: &mut State, ghost: &viper::Ped, peer: &Packet) -> Result<bool> {
+    let Some((weapon, attacking)) = peer.action else { return Ok(false) };
+    if weapon != st.ghost_weapon {
+        st.ghost_weapon = weapon;
+        let _ = if weapon == 0 { ghost.holster_weapon() } else { g.give_weapon(ghost, viper::Weapon::from_hash(weapon), 9999) };
+    }
+    let now = g.now_ms();
+    if attacking && now.saturating_sub(st.fight_at) > 1_500 {
+        let mine = ghost.entity().address();
+        let here = ghost.position()?;
+        let target = g
+            .nearby_peds(40.0)?
+            .into_iter()
+            .filter(|n| n.entity().address() != mine && n.is_alive())
+            .filter_map(|n| Some((dist(n.position().ok()?, here), n)))
+            .filter(|(d, _)| *d < if weapon == 0 { 4.0 } else { 30.0 })
+            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal))
+            .map(|(_, n)| n);
+        if let Some(t) = target {
+            ghost.fight(&t)?;
+            st.fight_at = now;
+            st.walking_to = None;
+        }
+    }
+    Ok(now.saturating_sub(st.fight_at) < 1_500)
 }
 
 /// Viste a `ped` con la ropa que llevás vos (los protagonistas creados por un mod vienen sin ropa).
@@ -858,6 +898,7 @@ fn parse(b: &[u8]) -> Option<Packet> {
                     }
                 }
             }
+            "A" => p.action = u(0).map(|w| (w as u32, u(1) == Some(1))),
             "Q" => p.wanted = u(0).map(|w| w.min(6) as u32),
             "O" => p.outfit = w.first().map(|o| o.chars().take(4000).collect()),
             "U" => {
