@@ -8571,7 +8571,30 @@ impl Split {
 /// line, in every build: what its submissions spent where (the parts add up
 /// to the first number; refreshes and copies are inside the lists' steps),
 /// and its time after each sending.
+/// How many refreshes a helper takes at a time in [`refresh_front`]
+/// (`VICTORY_REFRESH_CHUNK`, 1 to 128; 16). A submission averages some 200 of them,
+/// so at 128 there were two takes and two helpers at work while the others
+/// stood by (7,400 refreshes in 34 flushes a frame, 22 ms of the helpers'
+/// time in 10.5 of the frame's).
+fn refresh_chunk() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_REFRESH_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(16).clamp(1, 128))
+}
+
+/// Where the refreshes before a submission's steps go, in nanoseconds summed
+/// over the threads: checking which copy nothing, asking the write watch
+/// ahead, and the updates themselves (measured for the submitting thread's
+/// largest part, `refresh_front`).
+static REFRESH_NS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 fn submit_split_line(frames: f64) {
+    let r: [f64; 3] = std::array::from_fn(|i| REFRESH_NS[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+    if r.iter().sum::<f64>() > 0.0 {
+        tracing::info!(
+            "refreshes before steps per frame, threads' sum: {:.2} ms checking which copy nothing, {:.2} asking the write watch ahead, {:.2} updating",
+            r[0], r[1], r[2]
+        );
+    }
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
@@ -9229,12 +9252,15 @@ impl Batch {
         let many = spans.len() > FEW;
         if !many {
             let all = spans.len();
+            let checking = std::time::Instant::now();
             {
                 let j = crate::watch::read_journal();
                 spans.retain(|(shadow, from, to)| !shadow.nothing_new_in(&j, *from, *to - *from));
             }
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+            REFRESH_NS[0].fetch_add(checking.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
+        let asking = std::time::Instant::now();
         let ahead = !crate::watch::kept() && spans.len() > 1;
         if ahead {
             let j = crate::watch::read_journal();
@@ -9248,16 +9274,18 @@ impl Batch {
                 crate::watch::ask_ahead(&ranges);
             }
         }
+        REFRESH_NS[1].fetch_add(asking.elapsed().as_nanos() as u64, Ordering::Relaxed);
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         crate::shadow::wide_chunks(
             due.len(),
             move |i| due[i].refresh(),
             spans.len(),
-            128,
+            refresh_chunk(),
             move |start, end| {
                 let mut need = [0usize; 128];
                 let mut need_len = 0usize;
                 let mut skipped = 0u64;
+                let checking = std::time::Instant::now();
                 if many {
                     let j = crate::watch::read_journal();
                     for (offset, (shadow, from, to)) in spans[start..end].iter().enumerate() {
@@ -9277,10 +9305,13 @@ impl Batch {
                 if skipped > 0 {
                     FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
                 }
+                REFRESH_NS[0].fetch_add(checking.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                let updating = std::time::Instant::now();
                 for &idx in &need[..need_len] {
                     let (shadow, from, to) = &spans[idx];
                     Self::update(shadow, *from, *to);
                 }
+                REFRESH_NS[2].fetch_add(updating.elapsed().as_nanos() as u64, Ordering::Relaxed);
             },
         );
         if ahead {
