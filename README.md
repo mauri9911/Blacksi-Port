@@ -1,10 +1,19 @@
-# Secret Americas | Blacksi Port (`v2.3.0`)
+# Secret Americas | Blacksi Port (`v2.5.12`)
 
 Fork optimizado para **NVIDIA RTX** y **AMD Ryzen (Zen 4 / `znver4`)** basado en `foxhound` / `VIctory`, con DLSS 4 Transformer (`Preset K`), Frame Generation / Multi-FG (RTX 50), Paired Lanes (agua limpia en NVIDIA), Windows 10 Agility SDK y optimizaciones profundas de CPU/memoria.
 
 > **Este repositorio no contiene archivos, código ni assets del juego.** Necesitás tu propia copia legal.
 
 ---
+
+## Novedades en `v2.5.12` (2026-12-02)
+- **Copia paralela en 2 fases sin lock para búferes grandes (`update_or_defer` + `take_part`):** planifica 1 sola vez bajo lock y reparte pedazos de `256 KiB` sin lock entre todos los hilos; el búfer de `182,5 MB` bajó de `14,02 ms` → **`5,13 ms`** (**+17,6% FPS** medidos en escena fija: `24,4 → 28,7` promedio, **`29,7 FPS` / `33,7 ms`** pico; compilado en Fat LTO `znver4`).
+- **Launcher `v2.5.12`:** empaquetado actualizado con `victory.exe` Fat LTO `znver4`.
+
+## Novedades en `v2.5.6 – v2.5.11` (2026-12-02)
+- **Refrescos en paquetes de 16 (`v2.5.11`, `VICTORY_REFRESH_CHUNK=16`):** **+5% FPS** medidos en escena fija (`23,3 → 24,4 FPS`) al balancear todos los hilos de ayuda.
+- **Launcher bilingüe ES/EN (`v2.5.9–v2.5.10`):** botón ES/EN sin recargar la ventana.
+- **Auto-configuración y estabilidad (`v2.5.6–v2.5.8`):** configuración automática según CPU/GPU/VRAM/RAM, prioridad de residencia alta para render targets (placas de 8 GB), actualizador sin bucle, fix del guardián (`+0x2215c35`) y **Blacksi MP 0.8.0** (fantasma con arma, combate y nombre sobre la cabeza).
 
 ## Novedades en `v2.5.1` (2026-12-01)
 - **Componentes automáticos:** en Rutas → *Instalar componentes*, el launcher baja el Agility SDK 1.619.6 (Microsoft) y Streamline 2.14.16 / DLSS (NVIDIA) de sus fuentes oficiales, verifica el SHA-256 y completa las rutas solo. Si faltan, avisa al abrir.
