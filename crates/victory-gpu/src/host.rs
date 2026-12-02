@@ -8586,13 +8586,33 @@ fn refresh_chunk() -> usize {
 /// ahead, and the updates themselves (measured for the submitting thread's
 /// largest part, `refresh_front`).
 static REFRESH_NS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Largest single refresh span before `refresh_front` splits it into
+/// page-aligned pieces across helper threads (`VICTORY_REFRESH_SPLIT_KB`,
+/// default 0 = disabled; experimental).
+fn refresh_split() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let kb = std::env::var("VICTORY_REFRESH_SPLIT_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        kb.saturating_mul(1024)
+    })
+}
+
+/// The slowest single update of [`refresh_front`] since the last line: its
+/// nanoseconds and its span's bytes; and the updates over a millisecond.
+static REFRESH_SLOWEST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 fn submit_split_line(frames: f64) {
     let r: [f64; 3] = std::array::from_fn(|i| REFRESH_NS[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     if r.iter().sum::<f64>() > 0.0 {
         tracing::info!(
-            "refreshes before steps per frame, threads' sum: {:.2} ms checking which copy nothing, {:.2} asking the write watch ahead, {:.2} updating",
-            r[0], r[1], r[2]
+            "refreshes before steps per frame, threads' sum: {:.2} ms checking which copy nothing, {:.2} asking the write watch ahead, {:.2} updating;              slowest one {:.2} ms over {:.1} MB, {:.1} a frame over 1 ms",
+            r[0], r[1], r[2],
+            REFRESH_SLOWEST[0].swap(0, Ordering::Relaxed) as f64 / 1e6,
+            REFRESH_SLOWEST[1].swap(0, Ordering::Relaxed) as f64 / 1e6,
+            REFRESH_SLOWEST[2].swap(0, Ordering::Relaxed) as f64 / frames
         );
     }
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
@@ -9240,6 +9260,27 @@ impl Batch {
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
+        let split = refresh_split();
+        let spans = if split > 0 && spans.iter().any(|(_, from, to)| to.saturating_sub(*from) > split) {
+            const PAGE: usize = 65536;
+            let mut out = Vec::with_capacity(spans.len() + 32);
+            for (shadow, from, to) in spans {
+                if to.saturating_sub(from) > split {
+                    let mut at = from;
+                    while at < to {
+                        let next = ((at / PAGE) * PAGE + split).min(to);
+                        let next = if next <= at { (at + split).min(to) } else { next };
+                        out.push((shadow.clone(), at, next));
+                        at = next;
+                    }
+                } else {
+                    out.push((shadow, from, to));
+                }
+            }
+            out
+        } else {
+            spans
+        };
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
         FLUSHES[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         let _flush = crate::timeline::span("refreshes of copies");
@@ -9276,6 +9317,9 @@ impl Batch {
         }
         REFRESH_NS[1].fetch_add(asking.elapsed().as_nanos() as u64, Ordering::Relaxed);
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        let deferred_copies: std::sync::Arc<std::sync::Mutex<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool)>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let defer_cl = deferred_copies.clone();
         crate::shadow::wide_chunks(
             due.len(),
             move |i| due[i].refresh(),
@@ -9307,13 +9351,49 @@ impl Batch {
                 }
                 REFRESH_NS[0].fetch_add(checking.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 let updating = std::time::Instant::now();
+                let mut local_def: Vec<(usize, usize, bool)> = Vec::new();
                 for &idx in &need[..need_len] {
                     let (shadow, from, to) = &spans[idx];
-                    Self::update(shadow, *from, *to);
+                    let one = std::time::Instant::now();
+                    local_def.clear();
+                    let copied = shadow.update_or_defer(*from, *to - *from, 256 << 10, &mut local_def);
+                    if !local_def.is_empty() {
+                        let mut g = defer_cl.lock().unwrap_or_else(|e| e.into_inner());
+                        for &(a, b, k) in &local_def {
+                            g.push((shadow.clone(), a, b, k));
+                        }
+                    }
+                    let ns = one.elapsed().as_nanos() as u64;
+                    if copied > 0 {
+                        PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+                    }
+                    if ns > 1_000_000 {
+                        REFRESH_SLOWEST[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                    if REFRESH_SLOWEST[0].fetch_max(ns, Ordering::Relaxed) < ns {
+                        REFRESH_SLOWEST[1].store((*to - *from) as u64, Ordering::Relaxed);
+                    }
                 }
                 REFRESH_NS[2].fetch_add(updating.elapsed().as_nanos() as u64, Ordering::Relaxed);
             },
         );
+        let deferred_copies = std::mem::take(&mut *deferred_copies.lock().unwrap_or_else(|e| e.into_inner()));
+        if !deferred_copies.is_empty() {
+            let copying = std::time::Instant::now();
+            crate::shadow::wide_chunks(
+                0,
+                |_| {},
+                deferred_copies.len(),
+                1,
+                move |start, end| {
+                    for idx in start..end {
+                        let (shadow, from, to, known) = &deferred_copies[idx];
+                        shadow.take_part(*from, *to, *known);
+                    }
+                },
+            );
+            REFRESH_NS[2].fetch_add(copying.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         if ahead {
             crate::watch::ask_ahead_done();
         }

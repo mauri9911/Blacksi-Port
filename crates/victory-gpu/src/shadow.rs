@@ -4621,6 +4621,71 @@ impl Shadow {
         to - from
     }
 
+    /// Copies a single disjoint range previously planned by [`Shadow::plan_or_update`].
+    pub(crate) fn take_part(&self, from: usize, to: usize, known: bool) {
+        self.take(from, to, known);
+    }
+
+    /// Like [`Shadow::update`], but when a watched range's dirty bytes reach
+    /// `defer_over` (bytes), pushes `256 KiB` page-aligned copy pieces into
+    /// `deferred` instead of copying on the caller's thread so the caller can
+    /// fan them out lock-free across all worker threads.
+    pub(crate) fn update_or_defer(
+        &self,
+        address: usize,
+        len: usize,
+        defer_over: usize,
+        deferred: &mut Vec<(usize, usize, bool)>,
+    ) -> usize {
+        if self.place.is_some() {
+            return 0;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return 0;
+        }
+        if defer_over == 0 || self.has_pending.load(Ordering::Acquire) {
+            return self.update(address, len);
+        }
+        thread_local! {
+            static WRITTEN_DEF: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let prev = self.watched.load(Ordering::Relaxed);
+        if prev != NOT_WATCHED {
+            let planned = WRITTEN_DEF.with_borrow_mut(|written| {
+                let now = crate::watch::writes_into(from, to, true, written)?;
+                let next = if prev == GUARDED || crate::watch::guarded(from, to) { GUARDED } else { 1 };
+                if next != prev {
+                    self.watched.store(next, Ordering::Relaxed);
+                }
+                Some(self.plan_stale(from, to, now, written))
+            });
+            if let Some(runs) = planned {
+                let bytes: usize = runs.iter().map(|r| r.1 - r.0).sum();
+                if bytes >= defer_over {
+                    const PART: usize = 256 << 10;
+                    for (r_from, r_to, known) in runs {
+                        let mut at = r_from;
+                        while at < r_to {
+                            let next = ((at / PAGE) * PAGE + PART).min(r_to);
+                            let next = if next <= at { (at + PART).min(r_to) } else { next };
+                            deferred.push((at, next, known));
+                            at = next;
+                        }
+                    }
+                    return bytes;
+                }
+                let copied = self.take_all(runs);
+                self.refresh_check(from, to);
+                return copied;
+            }
+            self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+        }
+        self.copy(from, to);
+        to - from
+    }
+
     /// Diagnostic (`VICTORY_REFRESH_CHECK=1`; off by default): after a
     /// refresh of `[from, to)` that trusted the write watch or the guards,
     /// the first 256 bytes of every 64 KiB block of it are read from title
