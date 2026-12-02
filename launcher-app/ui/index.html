@@ -325,19 +325,34 @@ function tr(s){
   const k=s.trim(); if(EN[k]!==undefined)return s.replace(k,EN[k]);
   let o=s; for(const[a,b]of EN_PARTS)o=o.split(a).join(b); return o;
 }
+// El texto original (español) de cada nodo traducido, para volver sin recargar la ventana.
+const ORIG=new WeakMap();
+const MINE=new WeakMap(); // lo último que escribió el traductor en cada nodo
+function setText(n,t){if(t!==n.nodeValue){if(!ORIG.has(n))ORIG.set(n,n.nodeValue);MINE.set(n,t);n.nodeValue=t;}}
+function skip(n){return /^(SCRIPT|STYLE)$/.test(n.parentNode&&n.parentNode.nodeName);}
+function walkText(root,f){
+  const w=document.createTreeWalker(root,NodeFilter.SHOW_TEXT,{acceptNode:n=>skip(n)?NodeFilter.FILTER_REJECT:NodeFilter.FILTER_ACCEPT});let n;
+  while((n=w.nextNode()))f(n);
+}
 function translateNode(root){
   if(LANG!=="en")return;
-  const w=document.createTreeWalker(root,NodeFilter.SHOW_TEXT,{acceptNode:n=>/^(SCRIPT|STYLE)$/.test(n.parentNode&&n.parentNode.nodeName)?NodeFilter.FILTER_REJECT:NodeFilter.FILTER_ACCEPT});let n;
-  while((n=w.nextNode())){const t=tr(n.nodeValue);if(t!==n.nodeValue)n.nodeValue=t;}
+  walkText(root,n=>setText(n,tr(n.nodeValue)));
   root.querySelectorAll&&root.querySelectorAll("[placeholder],[title]").forEach(e=>{
-    if(e.placeholder)e.placeholder=tr(e.placeholder);if(e.title)e.title=tr(e.title);});
+    if(e.placeholder){e.dataset.phEs??=e.placeholder;e.placeholder=tr(e.dataset.phEs);}
+    if(e.title){e.dataset.tiEs??=e.title;e.title=tr(e.dataset.tiEs);}});
+}
+function untranslate(){
+  walkText(document.body,n=>{if(ORIG.has(n)){n.nodeValue=ORIG.get(n);ORIG.delete(n);}});
+  document.querySelectorAll("[data-ph-es]").forEach(e=>e.placeholder=e.dataset.phEs);
+  document.querySelectorAll("[data-ti-es]").forEach(e=>e.title=e.dataset.tiEs);
 }
 new MutationObserver(ms=>{if(LANG!=="en")return;for(const m of ms){
-  if(m.type==="characterData"){const t=tr(m.target.nodeValue);if(t!==m.target.nodeValue)m.target.nodeValue=t;}
-  m.addedNodes.forEach(n=>n.nodeType===3?(/^(SCRIPT|STYLE)$/.test(m.target.nodeName)||(n.nodeValue=tr(n.nodeValue))):translateNode(n));}})
+  // Un texto que el launcher reescribe (estado, avisos) es español nuevo: se olvida el original viejo.
+  if(m.type==="characterData"&&!skip(m.target)&&MINE.get(m.target)!==m.target.nodeValue){ORIG.delete(m.target);setText(m.target,tr(m.target.nodeValue));}
+  m.addedNodes.forEach(n=>n.nodeType===3?(skip(n)||setText(n,tr(n.nodeValue))):translateNode(n));}})
   .observe(document.body,{childList:true,subtree:true,characterData:true});
 function setLang(l){LANG=l;document.documentElement.lang=l;document.querySelectorAll("#langBtn b").forEach(b=>b.classList.toggle("on",b.dataset.l===l));
-  if(l==="en")translateNode(document.body);}
+  if(l==="en")translateNode(document.body);else untranslate();}
 
 // ---- Puente con Rust ----
 let seq=0;const waiting={};
@@ -465,7 +480,7 @@ async function tick(){
     x.beginPath();x.arc(p.x,p.y,p.r,0,7);x.fillStyle=`hsla(${p.h},95%,65%,${.35+.35*Math.sin(p.a)})`;x.shadowColor=`hsl(${p.h},95%,60%)`;x.shadowBlur=8;x.fill();}requestAnimationFrame(f);})();})();
 
 // ---- Arranque ----
-document.getElementById("langBtn").onclick=()=>{const l=LANG==="en"?"es":"en";cfg.Lang=l;call("save",{config:cfg}).finally(()=>{if(l==="es")location.reload();else setLang("en");});};
+document.getElementById("langBtn").onclick=()=>{const l=LANG==="en"?"es":"en";cfg.Lang=l;setLang(l);call("save",{config:cfg}).catch(()=>{});};
 call("init").then(r=>{cfg=r.config;setLang(cfg.Lang||((navigator.language||"es").toLowerCase().startsWith("es")?"es":"en"));hw=r.hw;ver.textContent="v"+r.version;hwcpu.textContent=hw.cpu;hwgpu.textContent=hw.gpu;hwram.textContent=hw.ram+" GB";bind();quick();tick();
   if(!cfg.GameExe||!cfg.Runtime){toast("Elegí el juego y el runtime en Rutas para empezar.");}
   call("precache_needed",{config:cfg}).then(n=>{if(n)toast("Primera vez con esta versión: al darle JUGAR se precargan los shaders y pipelines (unos minutos, una sola vez) para que el juego no se trabe.");});
