@@ -592,6 +592,12 @@ fn deps_install(show: &dyn Fn(&str)) -> Result<String, String> {
 /// Baja la versión publicada, la descomprime y deja un .cmd que espera a que se cierre el launcher,
 /// copia los archivos nuevos encima (blacksi.json, deps y data quedan) y lo vuelve a abrir.
 fn self_update(release: &str) -> Result<String, String> {
+    // Una sola vez por versión: si el reemplazo falló (el exe seguía en uso), no se reintenta en
+    // cada arranque, que es un bucle; se avisa y se baja a mano.
+    let tried = here().join("actualizacion_intentada.txt");
+    if std::fs::read_to_string(&tried).is_ok_and(|v| v.trim() == release) {
+        return Err(format!("La actualización a {release} no se pudo instalar sola (el launcher estaba en uso). Bajala de https://github.com/mauri9911/Blacksi-Port/releases/tag/{release}"));
+    }
     let url = format!("https://github.com/mauri9911/Blacksi-Port/releases/download/{release}/BlacksiPort-{release}.zip");
     let bytes = http_get(&url)?;
     let tmp = std::env::temp_dir().join("blacksi_update");
@@ -604,20 +610,13 @@ fn self_update(release: &str) -> Result<String, String> {
     if !ok || !src.join("Blacksi Port.exe").exists() {
         return Err("No se pudo descomprimir la actualización.".into());
     }
+    let _ = std::fs::write(&tried, release);
     let dst = here();
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // Se cierran todas las copias del launcher (también un puente `--bridge` abierto aparte): con
+    // cualquiera abierta, Windows no deja reemplazar el exe.
     let script = format!(
-        "@echo off
-
-timeout /t 2 /nobreak >nul
-
-taskkill /f /pid {pid} >nul 2>&1
-
-robocopy \"{src}\" \"{dst}\" /E /R:5 /W:1 /XF blacksi.json >nul
-
-start \"\" \"{exe}\"
-
-",
+        "@echo off\r\ntimeout /t 2 /nobreak >nul\r\ntaskkill /f /t /pid {pid} >nul 2>&1\r\ntaskkill /f /im \"Blacksi Port.exe\" >nul 2>&1\r\ntimeout /t 2 /nobreak >nul\r\nrobocopy \"{src}\" \"{dst}\" /E /R:10 /W:1 /XF blacksi.json actualizacion_intentada.txt >nul\r\nstart \"\" \"{exe}\"\r\n",
         pid = std::process::id(), src = src.display(), dst = dst.display(), exe = exe.display()
     );
     let cmd = tmp.join("actualizar.cmd");
