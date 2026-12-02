@@ -437,7 +437,8 @@ fn report(c: &Value, hw: &Value) -> Value {
         sha.get(..12).unwrap_or(""), cfg.join(", "), tele.trim(), crashes.len(), crashes.join("\n\n"), warns.join("\n")
     );
     let title = format!("[reporte] {} · {}{}", st(&hw["gpu"]), st(&hw["cpu"]), if crashes.is_empty() { "" } else { " · crash" });
-    json!({"title": anonymize(&title), "body": anonymize(&body), "crashes": crashes.len()})
+    let fatal = log.lines().any(|l| l.contains("panicked") || l.contains("exception") || l.contains("FATAL"));
+    json!({"title": anonymize(&title), "body": anonymize(&body), "crashes": crashes.len(), "fatal": fatal})
 }
 
 /// Abre el issue ya completo en el navegador: la persona lo revisa y lo manda con su cuenta.
@@ -561,6 +562,54 @@ start \"\" \"{exe}\"
     std::fs::write(&cmd, script).map_err(|e| e.to_string())?;
     Command::new("cmd").arg("/c").arg(&cmd).creation_flags(NO_WINDOW).spawn().map_err(|e| e.to_string())?;
     Ok(format!("Actualizando a {release}; el launcher se reabre solo."))
+}
+
+fn saves_dir(c: &Value) -> PathBuf {
+    PathBuf::from(s(c, "DataRoot")).join("data_fox").join("7952987A").join("saves")
+}
+
+/// Guarda la carpeta de partidas en un zip (para pasarla a otra PC).
+fn save_export(c: &Value) -> Result<String, String> {
+    let src = saves_dir(c);
+    if !src.exists() {
+        return Err("Todavía no hay partidas guardadas.".into());
+    }
+    let Some(out) = rfd::FileDialog::new().set_file_name("partida-gtavi.zip").add_filter("zip", &["zip"]).save_file() else {
+        return Err("Cancelado".into());
+    };
+    let ok = Command::new("tar").arg("-a").arg("-cf").arg(&out).arg("-C").arg(src.parent().unwrap()).arg("saves").creation_flags(NO_WINDOW).status().is_ok_and(|s| s.success());
+    if ok { Ok(format!("Partida guardada en {}", out.display())) } else { Err("No se pudo armar el zip.".into()) }
+}
+
+/// Reemplaza las partidas por las de un zip exportado; las actuales quedan en saves_backup_<hora>.
+fn save_import(c: &Value) -> Result<String, String> {
+    if running() {
+        return Err("Cerrá el juego antes de importar una partida.".into());
+    }
+    let Some(zip) = rfd::FileDialog::new().add_filter("zip", &["zip"]).pick_file() else {
+        return Err("Cancelado".into());
+    };
+    let dst = saves_dir(c);
+    let parent = dst.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
+    let tmp = parent.join("saves_import");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let ok = Command::new("tar").arg("-xf").arg(&zip).arg("-C").arg(&tmp).creation_flags(NO_WINDOW).status().is_ok_and(|s| s.success());
+    if !ok || !tmp.join("saves").is_dir() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err("Ese zip no es una partida exportada desde el launcher.".into());
+    }
+    let mut backup = String::new();
+    if dst.exists() {
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let b = parent.join(format!("saves_backup_{secs}"));
+        std::fs::rename(&dst, &b).map_err(|e| e.to_string())?;
+        backup = format!(" (la anterior quedó en {})", b.display());
+    }
+    std::fs::rename(tmp.join("saves"), &dst).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(format!("Partida importada{backup}"))
 }
 
 fn mods_dir(c: &Value) -> Option<PathBuf> {
@@ -781,6 +830,8 @@ fn handle(msg: &str, hw: &Value, proxy: &EventLoopProxy<UserEvent>) {
             "ips" => Ok(json!(local_ips())),
             "verify" => verify(c),
             "self_update" => self_update(args["release"].as_str().unwrap_or_default()).map(Value::String),
+            "save_export" => save_export(c).map(Value::String),
+            "save_import" => save_import(c).map(Value::String),
             "deps_missing" => Ok(json!(deps_missing(&load_config()))),
             "deps_install" => {
                 let px = proxy.clone();

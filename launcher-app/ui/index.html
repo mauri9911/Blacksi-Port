@@ -239,6 +239,7 @@ pre.env{max-height:330px;overflow:auto;font:12px Consolas,monospace;color:#c9c9d
         <div class="row"><div><label>Juego</label><p>game_scarlett_master.exe de tu dump.</p></div><div class="path"><input type="text" data-k="GameExe"><button class="btn" data-pick="GameExe">Elegir</button></div></div>
         <div class="row"><div><label>Runtime</label><p>victory.exe de Blacksi Port.</p></div><div class="path"><input type="text" data-k="Runtime"><button class="btn" data-pick="Runtime">Elegir</button></div></div>
         <div class="row"><div><label>Datos</label><p>Caché de shaders, logs y telemetría.</p></div><div class="path"><input type="text" data-k="DataRoot"><button class="btn" data-pick="DataRoot" data-folder>Elegir</button></div></div>
+        <div class="row"><div><label>Partida guardada</label><p>Pasá tu partida a otra PC (por ejemplo, una que ya pasó el prólogo). Al importar, la actual queda de respaldo.</p></div><div><button class="btn" id="saveExp" type="button">Exportar</button> <button class="btn pri" id="saveImp" type="button">Importar</button></div></div>
         <div class="row"><div><label>Componentes (Agility SDK + DLSS)</label><p>Los baja de Microsoft y NVIDIA, los verifica e instala solos al lado del launcher (~310 MB).</p></div><button class="btn pri" id="depsBtn" type="button">Instalar componentes</button></div>
         <div class="row"><div><label>Agility SDK</label><p>Opcional (Windows 10).</p></div><div class="path"><input type="text" data-k="AgilityDir"><button class="btn" data-pick="AgilityDir" data-folder>Elegir</button></div></div>
         <div class="row"><div><label>Streamline / DLSS</label><p>Opcional.</p></div><div class="path"><input type="text" data-k="StreamlineDir"><button class="btn" data-pick="StreamlineDir" data-folder>Elegir</button></div></div>
@@ -293,6 +294,8 @@ function quick(){
 const quickEl=document.getElementById("quick");
 
 // ---- Componentes ----
+document.getElementById("saveExp").onclick=()=>call("save_export",{config:cfg}).then(t=>toast(t,"ok")).catch(x=>x!=="Cancelado"&&toast(x,"err"));
+document.getElementById("saveImp").onclick=()=>call("save_import",{config:cfg}).then(t=>toast(t,"ok")).catch(x=>x!=="Cancelado"&&toast(x,"err"));
 document.getElementById("depsBtn").onclick=async e=>{
   const b=e.target;b.disabled=true;window.__deps=t=>{b.textContent=t;};
   try{toast(await call("deps_install"),"ok");const r=await call("init");cfg=r.config;bind();}catch(x){toast(x,"err");}
@@ -352,8 +355,12 @@ function drawSpark(){const c=document.getElementById("spark"),x=c.getContext("2d
   x.beginPath();fpsHist.forEach((v,i)=>{const px=i*w,py=c.height-(v/max)*c.height;i?x.lineTo(px,py):x.moveTo(px,py)});
   x.strokeStyle=g;x.lineWidth=4;x.shadowColor="#ff2d95";x.shadowBlur=16;x.stroke();
   x.lineTo((fpsHist.length-1)*w,c.height);x.lineTo(0,c.height);x.closePath();const f=x.createLinearGradient(0,0,0,c.height);f.addColorStop(0,"rgba(255,45,149,.35)");f.addColorStop(1,"rgba(255,45,149,0)");x.fillStyle=f;x.shadowBlur=0;x.fill();}
+let wasRunning=false;
 async function tick(){
   try{const r=await call("telemetry",{config:cfg});
+    // El juego se cerró con el launcher abierto: si fue un crash, ofrecer el reporte ahí mismo.
+    if(wasRunning&&!r.running)call("report",{config:cfg}).then(p=>{if(p.crashes>0||p.fatal)showReport(p,"El juego se cerró con un error");});
+    wasRunning=r.running;
     dot.classList.toggle("live",r.running);state.textContent=r.running?"Juego en marcha":"Listo para jugar";
     const t=r.t;if(r.running&&t&&t.fps){sFps.textContent=(+t.fps).toFixed(1);sMs.innerHTML=(+t.ms).toFixed(1)+"<i>ms</i>";sDraws.textContent=(+t.draws).toLocaleString("es-AR");
       if(t.draws>1000){fpsHist.push(+t.fps);if(fpsHist.length>60)fpsHist.shift();sAvg.textContent=(fpsHist.reduce((a,b)=>a+b,0)/fpsHist.length).toFixed(1);}drawSpark();}
