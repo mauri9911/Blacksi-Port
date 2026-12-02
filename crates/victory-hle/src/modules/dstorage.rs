@@ -641,7 +641,13 @@ fn scheduler() -> Option<&'static Scheduler> {
         let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<i32>().ok());
         let workers = match number("VICTORY_DSTORAGE_WORKERS") {
             Some(n) if n > 0 => n as usize,
-            _ => std::thread::available_parallelism().map_or(4, |n| n.get()),
+            // A third of the processors, at least 4: with one a processor (12 on a Ryzen 5
+            // 7500X3D) all of them unpacked at once while a scene streamed in, beside the title's
+            // threads and ours, and driving fast through the city (blacksi-bench `drive`, 30 m/s)
+            // had 9.5 % of its frames over 50 ms and 15 to 32 over 100 in three runs; with 4,
+            // 6.2 % and 10 to 14 in two, at the same frame rate. With 2 the title did not finish
+            // loading the scene.
+            _ => std::thread::available_parallelism().map_or(4, |n| (n.get() / 3).max(4)),
         };
         let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| p.clamp(-2, 2));
         let started = (0..workers)
