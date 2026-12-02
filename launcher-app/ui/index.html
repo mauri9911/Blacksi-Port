@@ -239,7 +239,7 @@ pre.env{max-height:330px;overflow:auto;font:12px Consolas,monospace;color:#c9c9d
         <div class="row"><div><label>Juego</label><p>game_scarlett_master.exe de tu dump.</p></div><div class="path"><input type="text" data-k="GameExe"><button class="btn" data-pick="GameExe">Elegir</button></div></div>
         <div class="row"><div><label>Runtime</label><p>victory.exe de Blacksi Port.</p></div><div class="path"><input type="text" data-k="Runtime"><button class="btn" data-pick="Runtime">Elegir</button></div></div>
         <div class="row"><div><label>Datos</label><p>Caché de shaders, logs y telemetría.</p></div><div class="path"><input type="text" data-k="DataRoot"><button class="btn" data-pick="DataRoot" data-folder>Elegir</button></div></div>
-        <div class="row"><div><label>Partida guardada</label><p>Pasá tu partida a otra PC (por ejemplo, una que ya pasó el prólogo). Al importar, la actual queda de respaldo.</p></div><div><button class="btn" id="saveExp" type="button">Exportar</button> <button class="btn pri" id="saveImp" type="button">Importar</button></div></div>
+        <div class="row"><div><label>Partida guardada</label><p>"Bajar" instala una partida con el prólogo ya pasado. Exportar/Importar pasan la tuya a otra PC. La actual siempre queda de respaldo.</p></div><div><button class="btn" id="saveDl" type="button">Bajar</button> <button class="btn" id="saveExp" type="button">Exportar</button> <button class="btn pri" id="saveImp" type="button">Importar</button></div></div>
         <div class="row"><div><label>Componentes (Agility SDK + DLSS)</label><p>Los baja de Microsoft y NVIDIA, los verifica e instala solos al lado del launcher (~310 MB).</p></div><button class="btn pri" id="depsBtn" type="button">Instalar componentes</button></div>
         <div class="row"><div><label>Agility SDK</label><p>Opcional (Windows 10).</p></div><div class="path"><input type="text" data-k="AgilityDir"><button class="btn" data-pick="AgilityDir" data-folder>Elegir</button></div></div>
         <div class="row"><div><label>Streamline / DLSS</label><p>Opcional.</p></div><div class="path"><input type="text" data-k="StreamlineDir"><button class="btn" data-pick="StreamlineDir" data-folder>Elegir</button></div></div>
@@ -295,6 +295,7 @@ const quickEl=document.getElementById("quick");
 
 // ---- Componentes ----
 document.getElementById("saveExp").onclick=()=>call("save_export",{config:cfg}).then(t=>toast(t,"ok")).catch(x=>x!=="Cancelado"&&toast(x,"err"));
+document.getElementById("saveDl").onclick=e=>{const b=e.target;b.disabled=true;b.textContent="Bajando…";call("save_download",{config:cfg}).then(t=>toast(t,"ok")).catch(x=>toast(x,"err")).finally(()=>{b.disabled=false;b.textContent="Bajar";});};
 document.getElementById("saveImp").onclick=()=>call("save_import",{config:cfg}).then(t=>toast(t,"ok")).catch(x=>x!=="Cancelado"&&toast(x,"err"));
 document.getElementById("depsBtn").onclick=async e=>{
   const b=e.target;b.disabled=true;window.__deps=t=>{b.textContent=t;};

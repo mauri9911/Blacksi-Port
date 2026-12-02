@@ -15,6 +15,7 @@ const NO_WINDOW: u32 = 0x0800_0000;
 /// Indice de mods publicado en el repo; solo se instalan zips de este repo.
 /// Qué versión está publicada en GitHub: launcher, victory.exe (sha256) y la release.
 const MANIFEST: &str = "https://raw.githubusercontent.com/mauri9911/Blacksi-Port/main/release/manifest.json";
+const SAVE_URL: &str = "https://github.com/mauri9911/Blacksi-Port/releases/download/save-prologo/partida-gtavi.zip";
 const MOD_INDEX: &str = "https://raw.githubusercontent.com/mauri9911/Blacksi-Port/main/mods/index.json";
 const MOD_URL_PREFIX: &str = "https://github.com/mauri9911/Blacksi-Port/";
 
@@ -589,13 +590,30 @@ fn save_import(c: &Value) -> Result<String, String> {
     let Some(zip) = rfd::FileDialog::new().add_filter("zip", &["zip"]).pick_file() else {
         return Err("Cancelado".into());
     };
+    save_import_zip(c, &zip)
+}
+
+/// Baja la partida publicada (prólogo terminado) y la instala igual que Importar.
+fn save_download(c: &Value) -> Result<String, String> {
+    if running() {
+        return Err("Cerrá el juego antes de instalar una partida.".into());
+    }
+    let bytes = http_get(SAVE_URL)?;
+    let zip = std::env::temp_dir().join("blacksi_partida.zip");
+    std::fs::write(&zip, bytes).map_err(|e| e.to_string())?;
+    let r = save_import_zip(c, &zip);
+    let _ = std::fs::remove_file(&zip);
+    r
+}
+
+fn save_import_zip(c: &Value, zip: &Path) -> Result<String, String> {
     let dst = saves_dir(c);
     let parent = dst.parent().unwrap().to_path_buf();
     std::fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
     let tmp = parent.join("saves_import");
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-    let ok = Command::new("tar").arg("-xf").arg(&zip).arg("-C").arg(&tmp).creation_flags(NO_WINDOW).status().is_ok_and(|s| s.success());
+    let ok = Command::new("tar").arg("-xf").arg(zip).arg("-C").arg(&tmp).creation_flags(NO_WINDOW).status().is_ok_and(|s| s.success());
     if !ok || !tmp.join("saves").is_dir() {
         let _ = std::fs::remove_dir_all(&tmp);
         return Err("Ese zip no es una partida exportada desde el launcher.".into());
@@ -831,6 +849,7 @@ fn handle(msg: &str, hw: &Value, proxy: &EventLoopProxy<UserEvent>) {
             "verify" => verify(c),
             "self_update" => self_update(args["release"].as_str().unwrap_or_default()).map(Value::String),
             "save_export" => save_export(c).map(Value::String),
+            "save_download" => save_download(c).map(Value::String),
             "save_import" => save_import(c).map(Value::String),
             "deps_missing" => Ok(json!(deps_missing(&load_config()))),
             "deps_install" => {
