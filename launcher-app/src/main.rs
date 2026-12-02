@@ -271,6 +271,10 @@ fn has_audio_output() -> bool {
     }
 }
 
+fn ver_num(v: &str) -> Vec<u32> {
+    v.trim_start_matches('v').split('.').map(|p| p.parse().unwrap_or(0)).collect()
+}
+
 /// Compara el launcher y el victory.exe locales con el manifiesto publicado en GitHub.
 fn verify(c: &Value) -> Result<Value, String> {
     use sha2::{Digest, Sha256};
@@ -281,7 +285,8 @@ fn verify(c: &Value) -> Result<Value, String> {
         .map(|b| Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect::<String>())
         .unwrap_or_default();
     Ok(json!({
-        "launcher_ok": remote_launcher.is_empty() || remote_launcher == VERSION,
+        // Solo si la publicada es más nueva (así una compilación local no se "actualiza" para atrás).
+        "launcher_ok": ver_num(remote_launcher) <= ver_num(VERSION),
         "launcher_remote": remote_launcher,
         "victory_ok": remote_victory.is_empty() || remote_victory == local_victory,
         "release": m["release"],
@@ -309,6 +314,13 @@ fn precache(c: &Value, hw: &Value, show: &dyn Fn(&str, u32)) -> Result<String, S
     let game = s(c, "GameExe");
     let game_dir = Path::new(&game).parent().ok_or("Elegí el ejecutable del juego.")?.to_path_buf();
     let env = port_env(c, hw);
+    let root = PathBuf::from(s(c, "DataRoot"));
+    for d in ["cache_fox", "data_fox", "state_fox"] {
+        let _ = std::fs::create_dir_all(root.join(d));
+    }
+    // Todo lo que digan victory shaders/warm queda en precarga.log, para poder ver por qué falló.
+    let log_path = root.join("precarga.log");
+    let mut log = std::fs::File::create(&log_path).map_err(|e| format!("No pude crear {}: {e}", log_path.display()))?;
     let stages: [(&str, Vec<String>); 2] = [
         ("Traduciendo shaders", vec!["shaders".into(), game_dir.to_string_lossy().into()]),
         ("Preparando pipelines", vec!["warm".into(), "--used".into()]),
@@ -316,12 +328,15 @@ fn precache(c: &Value, hw: &Value, show: &dyn Fn(&str, u32)) -> Result<String, S
     for (i, (name, args)) in stages.iter().enumerate() {
         show(name, 0);
         let mut cmd = Command::new(&runtime);
-        cmd.args(args).current_dir(&game_dir).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(NO_WINDOW);
+        let err = log.try_clone().map_err(|e| e.to_string())?;
+        cmd.args(args).current_dir(&game_dir).stdout(Stdio::piped()).stderr(err).creation_flags(NO_WINDOW);
         for (k, v) in &env {
             cmd.env(k, v.as_str().unwrap_or_default());
         }
         let mut child = cmd.spawn().map_err(|e| format!("No arrancó la precarga: {e}"))?;
         for line in std::io::BufReader::new(child.stdout.take().ok_or("sin salida")?).lines().map_while(Result::ok) {
+            use std::io::Write;
+            let _ = writeln!(log, "{line}");
             // "progress 37%" (shaders) o "1000 of 8357, 50 s" (pipelines).
             let pct = if let Some(p) = line.strip_prefix("progress ").and_then(|p| p.trim_end_matches('%').parse::<u32>().ok()) {
                 Some(p)
@@ -336,7 +351,7 @@ fn precache(c: &Value, hw: &Value, show: &dyn Fn(&str, u32)) -> Result<String, S
         let ok = child.wait().map(|st| st.success()).unwrap_or(false);
         // Sin pipelines anotadas (primera vez de todas) warm no tiene nada que hacer: no es un error.
         if !ok && i == 0 {
-            return Err("La traducción de shaders falló; mirá el log.".into());
+            return Err(format!("La traducción de shaders falló; mirá {}", log_path.display()));
         }
         show(name, 100);
     }
@@ -509,6 +524,43 @@ fn deps_install(show: &dyn Fn(&str)) -> Result<String, String> {
     }
     std::fs::write(config_path(), serde_json::to_string_pretty(&cfg).unwrap_or_default()).map_err(|e| e.to_string())?;
     Ok(if done.is_empty() { "Los componentes ya estaban instalados".into() } else { format!("Instalado: {}", done.join(" y ")) })
+}
+
+/// Baja la versión publicada, la descomprime y deja un .cmd que espera a que se cierre el launcher,
+/// copia los archivos nuevos encima (blacksi.json, deps y data quedan) y lo vuelve a abrir.
+fn self_update(release: &str) -> Result<String, String> {
+    let url = format!("https://github.com/mauri9911/Blacksi-Port/releases/download/{release}/BlacksiPort-{release}.zip");
+    let bytes = http_get(&url)?;
+    let tmp = std::env::temp_dir().join("blacksi_update");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let zip = tmp.join("u.zip");
+    std::fs::write(&zip, &bytes).map_err(|e| e.to_string())?;
+    let ok = Command::new("tar").arg("-xf").arg(&zip).arg("-C").arg(&tmp).creation_flags(NO_WINDOW).status().is_ok_and(|s| s.success());
+    let src = tmp.join(format!("BlacksiPort-{release}"));
+    if !ok || !src.join("Blacksi Port.exe").exists() {
+        return Err("No se pudo descomprimir la actualización.".into());
+    }
+    let dst = here();
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let script = format!(
+        "@echo off
+
+timeout /t 2 /nobreak >nul
+
+taskkill /f /pid {pid} >nul 2>&1
+
+robocopy \"{src}\" \"{dst}\" /E /R:5 /W:1 /XF blacksi.json >nul
+
+start \"\" \"{exe}\"
+
+",
+        pid = std::process::id(), src = src.display(), dst = dst.display(), exe = exe.display()
+    );
+    let cmd = tmp.join("actualizar.cmd");
+    std::fs::write(&cmd, script).map_err(|e| e.to_string())?;
+    Command::new("cmd").arg("/c").arg(&cmd).creation_flags(NO_WINDOW).spawn().map_err(|e| e.to_string())?;
+    Ok(format!("Actualizando a {release}; el launcher se reabre solo."))
 }
 
 fn mods_dir(c: &Value) -> Option<PathBuf> {
@@ -728,6 +780,7 @@ fn handle(msg: &str, hw: &Value, proxy: &EventLoopProxy<UserEvent>) {
             }
             "ips" => Ok(json!(local_ips())),
             "verify" => verify(c),
+            "self_update" => self_update(args["release"].as_str().unwrap_or_default()).map(Value::String),
             "deps_missing" => Ok(json!(deps_missing(&load_config()))),
             "deps_install" => {
                 let px = proxy.clone();

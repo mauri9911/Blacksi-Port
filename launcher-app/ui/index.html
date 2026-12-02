@@ -373,10 +373,11 @@ call("init").then(r=>{cfg=r.config;hw=r.hw;ver.textContent="v"+r.version;hwcpu.t
   if(!cfg.GameExe||!cfg.Runtime){toast("Elegí el juego y el runtime en Rutas para empezar.");}
   call("precache_needed",{config:cfg}).then(n=>{if(n)toast("Primera vez con esta versión: al darle JUGAR se precargan los shaders y pipelines (unos minutos, una sola vez) para que el juego no se trabe.");});
   call("report",{config:cfg}).then(r=>{if(r.crashes>0)showReport(r,"El juego se cerró con un error");});
-  call("deps_missing").then(m=>{if(m.length)toast("Faltan componentes: "+m.join(" y ")+". Instalalos en Rutas → Instalar componentes.","err");});
+  call("deps_missing").then(m=>{if(m.length){toast("Instalando "+m.join(" y ")+"…");document.getElementById("depsBtn").click();}});
   call("verify",{config:cfg}).then(v=>{
     if(v.launcher_ok&&v.victory_ok){toast("Archivos al día con GitHub ("+v.release+")","ok");return;}
     const what=[!v.launcher_ok&&"launcher (hay v"+v.launcher_remote+")",!v.victory_ok&&"victory.exe"].filter(Boolean).join(" y ");
+    if(!v.launcher_ok){toast("Hay una versión nueva ("+v.release+"): actualizando…");call("self_update",{release:v.release}).then(t=>toast(t,"ok")).catch(e=>toast("No se pudo actualizar: "+e,"err"));return;}
     toast("Desactualizado: "+what+". Bajá la "+v.release+" de GitHub.","err");
   }).catch(e=>toast("No pude verificar con GitHub: "+e));});
 </script>
