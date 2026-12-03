@@ -2795,12 +2795,68 @@ fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
 fn word_runs_into(at: usize, title: &[u8], held: &[u8], runs: &mut Vec<(usize, usize)>) {
     runs.clear();
     #[cfg(target_arch = "x86_64")]
-    if at % 4 == 0 && title.len() % 4 == 0 && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: the processor has AVX2, and the lengths are the same.
-        unsafe { word_runs_avx2_into(title, held, runs) };
-        return;
+    if at % 4 == 0 && title.len() % 4 == 0 && title.len() == held.len() {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: the processor has AVX-512F, and the lengths are the same.
+            unsafe { word_runs_avx512_into(title, held, runs) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the processor has AVX2, and the lengths are the same.
+            unsafe { word_runs_avx2_into(title, held, runs) };
+            return;
+        }
     }
     *runs = dword_runs(at, title, held, 0);
+}
+
+/// # Safety
+/// AVX-512F, and two slices of one length, whole words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn word_runs_avx512_into(title: &[u8], held: &[u8], runs: &mut Vec<(usize, usize)>) {
+    use std::arch::x86_64::*;
+    runs.clear();
+    let mut push = |from: usize, len: usize| match runs.last_mut() {
+        Some((a, n)) if *a + *n == from => *n += len,
+        _ => {
+            if runs.is_empty() && runs.capacity() < 128 {
+                runs.reserve(128);
+            }
+            runs.push((from, len));
+        }
+    };
+    let n = title.len();
+    let mut i = 0;
+    while i + 256 <= n {
+        let mut differ = 0u64;
+        for k in 0..4 {
+            // SAFETY: inside both slices (`i + 256 <= n`).
+            let m = unsafe {
+                _mm512_cmpneq_epi32_mask(
+                    _mm512_loadu_si512(title.as_ptr().add(i + 64 * k).cast()),
+                    _mm512_loadu_si512(held.as_ptr().add(i + 64 * k).cast()),
+                )
+            };
+            differ |= u64::from(m) << (16 * k);
+        }
+        while differ != 0 {
+            let first = differ.trailing_zeros();
+            let count = (differ >> first).trailing_ones();
+            push(i + 4 * first as usize, 4 * count as usize);
+            if first + count >= 64 {
+                break;
+            }
+            differ &= u64::MAX << (first + count);
+        }
+        i += 256;
+    }
+    while i + 4 <= n {
+        if title[i..i + 4] != held[i..i + 4] {
+            push(i, 4);
+        }
+        i += 4;
+    }
 }
 
 /// # Safety
@@ -4937,6 +4993,7 @@ impl Shadow {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
             static RUNS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+            static ALL_RUNS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
@@ -4952,42 +5009,53 @@ impl Shadow {
         let mut stat_runs = 0u64;
         TITLE.with_borrow_mut(|title| {
             RUNS.with_borrow_mut(|runs| {
-                title.resize(PAGE, 0);
-                let mut at = from;
-                while at < to {
-                    let n = (PAGE - at % PAGE).min(to - at);
-                    let title = &mut title[..n];
-                    // (Pages that are not there read as zeros.)
-                    crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
-                    // SAFETY: inside the mapping of the copy's CPU side, which
-                    // nothing else reads or writes there (the card copies from
-                    // it): no shader's range holds it, and the parts of a
-                    // refresh lie apart.
-                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
-                    let was = crate::host::upcheck::on().then(|| held.to_vec());
-                    if whole {
-                        runs.clear();
-                        runs.push((0, n));
-                    } else {
-                        word_runs_into(at, held, title, runs);
+                ALL_RUNS.with_borrow_mut(|all_runs| {
+                    title.resize(PAGE, 0);
+                    all_runs.clear();
+                    let mut at = from;
+                    while at < to {
+                        let n = (PAGE - at % PAGE).min(to - at);
+                        let title = &mut title[..n];
+                        // (Pages that are not there read as zeros.)
+                        crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                        // SAFETY: inside the mapping of the copy's CPU side, which
+                        // nothing else reads or writes there (the card copies from
+                        // it): no shader's range holds it, and the parts of a
+                        // refresh lie apart.
+                        let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
+                        let was = crate::host::upcheck::on().then(|| held.to_vec());
+                        if whole {
+                            runs.clear();
+                            runs.push((0, n));
+                        } else {
+                            word_runs_into(at, held, title, runs);
+                        }
+                        let base_off = at - start;
+                        for &(a, len) in runs.iter() {
+                            held[a..a + len].copy_from_slice(&title[a..a + len]);
+                            let off = base_off + a;
+                            match all_runs.last_mut() {
+                                Some((prev, plen)) if *prev + *plen == off => *plen += len,
+                                _ => all_runs.push((off, len)),
+                            }
+                        }
+                        if let Some(was) = was {
+                            crate::host::upcheck::note(self.id, base_off, &was, held);
+                        }
+                        stat_checked += n as u64;
+                        if runs.is_empty() {
+                            stat_unchanged += n as u64;
+                        } else {
+                            stat_copied += runs.iter().map(|r| r.1 as u64).sum::<u64>();
+                            stat_runs += runs.len() as u64;
+                        }
+                        at += n;
                     }
-                    for &(a, len) in runs.iter() {
-                        held[a..a + len].copy_from_slice(&title[a..a + len]);
+                    if !all_runs.is_empty() {
+                        self.changed_runs(0, all_runs);
+                        self.card_changed_runs(all_runs.iter().map(|&(off, len)| (off, off + len)));
                     }
-                    self.changed_runs(at - start, runs);
-                    self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
-                    if let Some(was) = was {
-                        crate::host::upcheck::note(self.id, at - start, &was, held);
-                    }
-                    stat_checked += n as u64;
-                    if runs.is_empty() {
-                        stat_unchanged += n as u64;
-                    } else {
-                        stat_copied += runs.iter().map(|r| r.1 as u64).sum::<u64>();
-                        stat_runs += runs.len() as u64;
-                    }
-                    at += n;
-                }
+                });
             });
         });
         SEND[0].fetch_add(stat_checked, Ordering::Relaxed);
@@ -6267,6 +6335,15 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         if let Some(shadow) = map.get(&named) {
             note(shadow);
             return Some(shadow.clone());
+        }
+        if window_within() {
+            let there = map.range((cell, 0)..=(named.0, u64::MAX)).map(|(key, _)| *key);
+            if let Some(key) = holder(there, named.0, named.0 + named.1)
+                && let Some(shadow) = map.get(&key)
+            {
+                note(shadow);
+                return Some(shadow.clone());
+            }
         }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
