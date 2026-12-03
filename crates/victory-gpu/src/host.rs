@@ -2398,6 +2398,19 @@ fn scratch_wb() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_WB").is_none_or(|v| v != "0"))
 }
 
+/// Whether pooled [`HostList`] scratch chunks use CPU-mapped ReBAR card memory
+/// (`D3D12_HEAP_TYPE_GPU_UPLOAD`, `VICTORY_SCRATCH_CARD=1`; from Darner PR #198).
+fn scratch_card(host: &Host) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SCRATCH_CARD").is_some_and(|v| v == "1") && host.mapped_card_memory();
+        if on {
+            tracing::info!("list scratch in CPU-mapped ReBAR card memory (VICTORY_SCRATCH_CARD=1)");
+        }
+        on
+    })
+}
+
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     if scratch_pool()
@@ -2408,7 +2421,11 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = if scratch_wb() {
+    let (buffer, data) = if scratch_card(host) {
+        host.mapped_card_buffer(size, false)
+            .or_else(|| host.writeback_upload_buffer(size))
+            .or_else(|| host.upload_buffer(size))?
+    } else if scratch_wb() {
         host.writeback_upload_buffer(size).or_else(|| host.upload_buffer(size))?
     } else {
         host.upload_buffer(size)?
