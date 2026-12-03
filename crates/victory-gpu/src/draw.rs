@@ -3398,8 +3398,10 @@ impl State {
         // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
+        static CATCHUP_FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let catchup_full = *CATCHUP_FULL.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP_FULL").is_none_or(|v| v != "0"));
         let pressured = crate::residency::pressured();
-        let catchup_active = catchup && on_time >= 1024 && room && !pressured;
+        let catchup_active = catchup && on_time >= 256 && (room || catchup_full) && !pressured;
         let (per_frame, span) = if catchup_active { (per_frame * 3, span * 3) } else { (per_frame, span) };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
