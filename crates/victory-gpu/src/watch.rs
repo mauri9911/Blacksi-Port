@@ -713,6 +713,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
+    between::standing();
     ask_once_end();
     ask_ahead(ranges);
     ask_rest(ranges);
@@ -778,6 +779,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     let kept = !ahead.is_empty();
     j.kept = kept;
     KEPT.store(kept, std::sync::atomic::Ordering::Release);
+    between::asked(&ahead);
     j.ahead = ahead;
 }
 
@@ -5661,5 +5663,168 @@ mod ask_holds {
         assert!(done.load(SeqCst));
         // And all of them are let go.
         drop(Askings::hold(vec![(AT, AT + 20)]));
+    }
+}
+
+pub(crate) use between::Submission;
+
+/// Askings between submissions (`VICTORY_ASK_BETWEEN=1`; ported from VictoryX).
+/// Moves `GetWriteWatch` resets onto a background helper thread between
+/// submissions so the submitting thread finds only pages written since.
+mod between {
+    use super::{Asking, PAGE, journal_mut, kernel_written, next_asking, published};
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::{Condvar, Mutex};
+
+    pub(super) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_BETWEEN").is_some_and(|v| v == "1"))
+    }
+
+    const PIECE: usize = (16 << 20) / PAGE;
+    const KEEP: u64 = 36;
+
+    static STANDING: AtomicBool = AtomicBool::new(false);
+
+    struct Recent {
+        ranges: Vec<(usize, usize, u64)>,
+        round: u64,
+        served: u64,
+    }
+
+    static RECENT: (Mutex<Recent>, Condvar) =
+        (Mutex::new(Recent { ranges: Vec::new(), round: 0, served: 0 }), Condvar::new());
+
+    static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+    pub(super) fn standing() {
+        if on() {
+            STANDING.store(true, SeqCst);
+        }
+    }
+
+    pub(crate) struct Submission(());
+
+    impl Submission {
+        pub(crate) fn begins() -> Submission {
+            standing();
+            Submission(())
+        }
+    }
+
+    impl Drop for Submission {
+        fn drop(&mut self) {
+            ended();
+        }
+    }
+
+    fn ended() {
+        if !on() {
+            return;
+        }
+        {
+            let _recent = RECENT.0.lock().unwrap_or_else(|e| e.into_inner());
+            STANDING.store(false, SeqCst);
+        }
+        RECENT.1.notify_one();
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let _ = std::thread::Builder::new().name("victory-ask-between".into()).spawn(serve);
+        });
+    }
+
+    pub(super) fn asked(asked: &[(usize, usize)]) {
+        if !on() || asked.is_empty() {
+            return;
+        }
+        let mut recent = RECENT.0.lock().unwrap_or_else(|e| e.into_inner());
+        recent.round += 1;
+        let round = recent.round;
+        let mut all: Vec<(usize, usize, u64)> = std::mem::take(&mut recent.ranges);
+        all.retain(|r| r.2 + KEEP > round);
+        all.extend(asked.iter().filter(|r| r.0 < r.1).map(|&(a, b)| (a, b, round)));
+        all.sort_unstable();
+        let mut joined: Vec<(usize, usize, u64)> = Vec::with_capacity(all.len());
+        for (a, b, r) in all {
+            match joined.last_mut() {
+                Some(last) if a < last.1 => {
+                    last.1 = last.1.max(b);
+                    last.2 = last.2.max(r);
+                }
+                _ => joined.push((a, b, r)),
+            }
+        }
+        recent.ranges = joined;
+    }
+
+    fn pieces(ranges: &[(usize, usize, u64)]) -> Vec<(usize, usize)> {
+        let mut by_round: Vec<&(usize, usize, u64)> = ranges.iter().collect();
+        by_round.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+        let mut out = Vec::new();
+        for &&(a, b, _) in &by_round {
+            let mut at = a;
+            while at < b {
+                let to = b.min(at + PIECE);
+                out.push((at, to));
+                at = to;
+            }
+        }
+        out
+    }
+
+    fn serve() -> ! {
+        loop {
+            let pass = {
+                let mut recent = RECENT.0.lock().unwrap_or_else(|e| e.into_inner());
+                while recent.served == recent.round || recent.ranges.is_empty() || STANDING.load(SeqCst) {
+                    recent = RECENT.1.wait(recent).unwrap_or_else(|e| e.into_inner());
+                }
+                recent.served = recent.round;
+                pieces(&recent.ranges)
+            };
+            let began = std::time::Instant::now();
+            for (first, last) in pass {
+                if ask(first, last) == Asked::Cut {
+                    COUNTS[3].fetch_add(1, Relaxed);
+                    break;
+                }
+            }
+            COUNTS[2].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        }
+    }
+
+    #[derive(PartialEq, Debug)]
+    enum Asked {
+        Done,
+        Cut,
+    }
+
+    fn ask(first: usize, last: usize) -> Asked {
+        if STANDING.load(SeqCst) {
+            return Asked::Cut;
+        }
+        if published(first * PAGE, last * PAGE) {
+            return Asked::Done;
+        }
+        let _range = Asking::hold(first, last);
+        if STANDING.load(SeqCst) {
+            return Asked::Cut;
+        }
+        COUNTS[0].fetch_add(1, Relaxed);
+        let Some(pages) = kernel_written(first, last) else {
+            COUNTS[4].fetch_add(1, Relaxed);
+            return Asked::Done;
+        };
+        if pages.is_empty() {
+            return Asked::Done;
+        }
+        COUNTS[1].fetch_add(pages.iter().map(|p| u64::from(p.1.count_ones())).sum(), Relaxed);
+        let mut j = journal_mut();
+        let now = next_asking();
+        for &(page, parts) in &pages {
+            j.note(page, parts, now);
+        }
+        Asked::Done
     }
 }

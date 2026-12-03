@@ -6157,6 +6157,9 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // `VICTORY_ASK_BETWEEN`: no asking between submissions until this
+        // one is prepared and sent (dropped as it returns).
+        let _preparing = crate::watch::Submission::begins();
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
         for run in runs {

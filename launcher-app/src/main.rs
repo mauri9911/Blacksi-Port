@@ -156,10 +156,12 @@ fn port_env(c: &Value, hw: &Value) -> Map<String, Value> {
         ("VICTORY_HELPER_PRIORITY", "1"), ("VICTORY_POOL_DISCARD", "1"), ("VICTORY_BURY_ASIDE", "1"),
         ("VICTORY_FILL_TITLE", "2"), ("VICTORY_PLACED_ORDER", "1"), ("VICTORY_LAND_SKIP", "1"),
         ("VICTORY_AMBIENT_SPECULAR", "1"),
-        // Reflejos y aire limitados a la luz de alrededor (de VIctory-Neo): sin rayos, adentro de
-        // las casas reflejaban el cielo (vidrios y mesas blancas, puntos blancos en el aire).
-        ("VICTORY_AMBIENT_REFLECT", "1"), ("VICTORY_AMBIENT_REFLECT_IN", "CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha"),
+        // Aire interior limitado a la luz de alrededor (de VIctory-Neo): sin rayos, el polvo
+        // adentro de las casas se veía como puntos blancos. (VICTORY_AMBIENT_REFLECT desactivado
+        // por defecto porque aplastaba los reflejos.)
         ("VICTORY_AMBIENT_ALPHA", "4"),
+        // Reutilizar ventanas vivas más largas en la misma celda de 4 MiB (de VictoryX): ahorra VRAM/RAM.
+        ("VICTORY_WINDOW_WITHIN", "1"),
     ] {
         set(k, v.to_string());
     }

@@ -6233,6 +6233,14 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// Reuse a longer live window in the same 4 MiB cell that already holds
+/// `[start, start + len)` (`VICTORY_WINDOW_WITHIN=1`, from VictoryX; saves
+/// ~0.6–1.1 GB VRAM/RAM from overlapping window allocations).
+fn window_within() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_WITHIN").is_some_and(|v| v == "1"))
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
@@ -6277,6 +6285,15 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if let Some(shadow) = map.get(&(start, len)) {
         note(shadow);
         return Some(shadow.clone());
+    }
+    if window_within() {
+        let there = map.range((cell, 0)..=(start, u64::MAX)).map(|(key, _)| *key);
+        if let Some(key) = holder(there, start, start + len)
+            && let Some(shadow) = map.get(&key)
+        {
+            note(shadow);
+            return Some(shadow.clone());
+        }
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
