@@ -2836,6 +2836,9 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// Merged `[start, end)` spans per host copy refreshed since the last
+    /// title copy (`VICTORY_REFRESH_WITHIN`, on unless `0`; from Darner PR #198).
+    refreshed_within: std::collections::HashMap<usize, Vec<(usize, usize)>, std::hash::BuildHasherDefault<AddressHash>>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -2891,6 +2894,7 @@ impl Deferred {
     /// date before them is not any more.
     fn title_written(&mut self) {
         self.refreshed.clear();
+        self.refreshed_within.clear();
         self.gpu_written.clear();
         self.filled.clear();
     }
@@ -7825,6 +7829,36 @@ impl HostList {
         self.deferred().copies.push(Step::Fill(dst as usize, src as usize, len, to));
     }
 
+/// Whether `HostList::defer_refresh` skips a refresh whose `[address, address + len)`
+/// is already covered by earlier refreshes of the same copy since the last title copy
+/// (`VICTORY_REFRESH_WITHIN=0` disables; ported from Darner PR #198).
+fn refresh_within() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_WITHIN").is_none_or(|v| v != "0"))
+}
+
+fn refresh_within_covers_or_insert(spans: &mut Vec<(usize, usize)>, start: usize, end: usize) -> bool {
+    let idx = spans.partition_point(|&(a, _)| a <= start);
+    if idx > 0 && spans[idx - 1].1 >= end {
+        return true;
+    }
+    let mut lo = start;
+    let mut hi = end;
+    let mut merge_from = idx;
+    if idx > 0 && spans[idx - 1].1 >= lo {
+        merge_from = idx - 1;
+        lo = spans[merge_from].0;
+        hi = hi.max(spans[merge_from].1);
+    }
+    let mut merge_to = idx;
+    while merge_to < spans.len() && spans[merge_to].0 <= hi {
+        hi = hi.max(spans[merge_to].1);
+        merge_to += 1;
+    }
+    spans.splice(merge_from..merge_to, std::iter::once((lo, hi)));
+    false
+}
+
     /// Brings `[address, address + len)` of a buffer's host copy up to date
     /// when the list is submitted (once per range until a title copy
     /// intervenes), keeping the copy alive until the list is reset.
@@ -7835,7 +7869,15 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        let copy = std::sync::Arc::as_ptr(shadow) as usize;
+        if len > 0 && Self::refresh_within() {
+            let end = address.saturating_add(len);
+            let spans = deferred.refreshed_within.entry(copy).or_default();
+            if Self::refresh_within_covers_or_insert(spans, address, end) {
+                return;
+            }
+        }
+        let key = (copy, address, len);
         if deferred.refreshed.insert(key) {
             deferred
                 .copies
