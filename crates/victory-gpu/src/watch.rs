@@ -1791,6 +1791,16 @@ impl Blocks {
         self.0.get(&(word / Blocks::WORDS)).map_or(0, |piece| piece[word % Blocks::WORDS])
     }
 
+    fn all(&self, first: usize, last: usize) -> bool {
+        for word in first / 64..last.div_ceil(64) {
+            let mask = in_word(word * 64, first, last);
+            if (self.word(word) & mask) != mask {
+                return false;
+            }
+        }
+        true
+    }
+
     fn contains(&self, block: usize) -> bool {
         self.word(block / 64) >> (block % 64) & 1 != 0
     }
@@ -2289,13 +2299,24 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let g = guards_timed();
-        if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) && !unsettled(first, last) {
+        if g.clean.all(first, last) && !BESIDE.any(first, last) && !unsettled(first, last) {
             // Nothing written, mapped or new since the range was last taken.
             #[cfg(feature = "diagnostics")]
             tally(3, 1);
             return Some(Vec::new());
         }
-        g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect()
+        // Word-level `absent & !held` scan (from Darner PR #314): avoids
+        // per-block BTreeMap lookups under the guards lock.
+        let mut out = Vec::new();
+        for word in first / 64..last.div_ceil(64) {
+            let mut bits = (g.absent.word(word) & !g.held.word(word)) & in_word(word * 64, first, last);
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                out.push(word * 64 + bit);
+                bits &= bits - 1;
+            }
+        }
+        out
     };
     let mut came: Vec<(usize, bool)> = Vec::new();
     let mut uncommitted_until = first;
